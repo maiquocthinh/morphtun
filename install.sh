@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="${MORPHTUN_REPO:-OWNER/morphtun}"
+REPO="${MORPHTUN_REPO:-maiquocthinh/morphtun}"
 VERSION="${MORPHTUN_VERSION:-latest}"
 
-if [ "$REPO" = "OWNER/morphtun" ] || [ -z "$REPO" ]; then
-  echo "error: set MORPHTUN_REPO=<github-owner>/morphtun (or replace OWNER in install.sh)" >&2
+if [ -z "$REPO" ]; then
+  echo "error: set MORPHTUN_REPO=<github-owner>/morphtun" >&2
   exit 1
 fi
 

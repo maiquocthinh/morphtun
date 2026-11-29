@@ -15,10 +15,10 @@ A private TCP reverse tunnel written in Go — single binary, single public port
 
 ### Binaries
 
-Download from [Releases](https://github.com/OWNER/morphtun/releases), or install on Linux with:
+Download from [Releases](https://github.com/maiquocthinh/morphtun/releases), or install on Linux with:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/morphtun/main/install.sh | MORPHTUN_REPO=OWNER/morphtun sh
+curl -fsSL https://raw.githubusercontent.com/maiquocthinh/morphtun/master/install.sh | sh
 ```
 
 ### Source
