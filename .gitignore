@@ -1,0 +1,14 @@
+# Local documentation & host credentials (never commit)
+docs/
+
+# Build outputs & binaries
+dist/
+morphtun
+morphtun.exe
+*.exe
+*.out
+
+# Tooling / OS
+.zcode/
+.DS_Store
+Thumbs.db
