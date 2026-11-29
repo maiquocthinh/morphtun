@@ -1,4 +1,4 @@
-module morphtun
+module github.com/maiquocthinh/morphtun
 
 go 1.25
 
