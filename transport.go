@@ -42,8 +42,59 @@ type TransportAdapter interface {
 	Detect(ctx context.Context, server, token string) error
 	FetchStatus(ctx context.Context, server, token string) ([]ServiceInfo, error)
 	DialEndpoint(ctx context.Context, server, path string, query url.Values) (CtrlConn, error)
+}
+
+type StreamTransport interface {
+	TransportAdapter
 	DialUseStream(ctx context.Context, server, service, token string) (io.ReadWriteCloser, error)
 	DialStream(ctx context.Context, server, path string, query url.Values) (io.ReadWriteCloser, error)
+}
+
+type PacketTransport interface {
+	TransportAdapter
+	DialUsePackets(ctx context.Context, server, service, token string) (PacketStream, error)
+	DialPackets(ctx context.Context, server, path string, query url.Values) (PacketStream, error)
+}
+
+var (
+	_ StreamTransport = rawTCPAdapter{}
+	_ PacketTransport = rawUDPAdapter{}
+	_ StreamTransport = wsAdapter{}
+	_ PacketTransport = wsAdapter{}
+	_ StreamTransport = httpLongPollAdapter{}
+	_ PacketTransport = httpLongPollAdapter{}
+)
+
+func dialUseStream(ctx context.Context, a TransportAdapter, server, service, token string) (io.ReadWriteCloser, error) {
+	st, ok := a.(StreamTransport)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return st.DialUseStream(ctx, server, service, token)
+}
+
+func dialDataStream(ctx context.Context, a TransportAdapter, server, path string, query url.Values) (io.ReadWriteCloser, error) {
+	st, ok := a.(StreamTransport)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return st.DialStream(ctx, server, path, query)
+}
+
+func dialUsePackets(ctx context.Context, a TransportAdapter, server, service, token string) (PacketStream, error) {
+	pt, ok := a.(PacketTransport)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return pt.DialUsePackets(ctx, server, service, token)
+}
+
+func dialDataPackets(ctx context.Context, a TransportAdapter, server, path string, query url.Values) (PacketStream, error) {
+	pt, ok := a.(PacketTransport)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return pt.DialPackets(ctx, server, path, query)
 }
 
 func IsTransportError(err error) bool {
@@ -113,6 +164,7 @@ func (rawTCPAdapter) DialEndpoint(ctx context.Context, server, path string, quer
 	req := rawRequest{
 		Op:      rawOpExpose,
 		Token:   query.Get("token"),
+		Kind:    ServiceKind(query.Get("kind")),
 		Service: query.Get("service"),
 		Port:    query.Get("port"),
 	}
@@ -257,28 +309,365 @@ func mapServerError(text string) error {
 	}
 }
 
-// --- b1: Raw UDP (stub) ---
+// --- b1: Raw UDP ---
+
+const (
+	udpProbeAttempts           = 3
+	udpProbeAttemptTimeout     = 800 * time.Millisecond
+	udpOpenRetryAttempts       = 3
+	udpOpenRetryTimeout        = 500 * time.Millisecond
+	udpClientKeepaliveInterval = 25 * time.Second
+)
 
 type rawUDPAdapter struct{}
 
 func (rawUDPAdapter) ID() string                     { return "udp" }
 func (rawUDPAdapter) Tier() string                   { return "b1" }
 func (rawUDPAdapter) Supports(kind ServiceKind) bool { return kind == KindUDP }
-func (rawUDPAdapter) Implemented() bool              { return false }
-func (rawUDPAdapter) Detect(context.Context, string, string) error {
-	return ErrNotImplemented
+func (rawUDPAdapter) Implemented() bool              { return true }
+
+func (rawUDPAdapter) dialControlAdapter(ctx context.Context, server, token string) (TransportAdapter, error) {
+	return probeCandidates(ctx, server, token, KindTCP, adaptersForKind(KindTCP))
 }
-func (rawUDPAdapter) FetchStatus(context.Context, string, string) ([]ServiceInfo, error) {
-	return nil, ErrNotImplemented
+
+func (rawUDPAdapter) Detect(ctx context.Context, server, token string) error {
+	nonce, err := generateHexToken(8)
+	if err != nil {
+		return err
+	}
+	_, _, _, err = exchangeUDPReply(ctx, server, udpPktProbe, udpOpenReq{
+		Token: token,
+		ReqID: nonce,
+	}, udpProbeAttempts, udpProbeAttemptTimeout, "udp probe", false)
+	return err
 }
-func (rawUDPAdapter) DialEndpoint(context.Context, string, string, url.Values) (CtrlConn, error) {
-	return nil, ErrNotImplemented
+
+func (a rawUDPAdapter) FetchStatus(ctx context.Context, server, token string) ([]ServiceInfo, error) {
+	ctrlAdapter, err := a.dialControlAdapter(ctx, server, token)
+	if err != nil {
+		return nil, err
+	}
+	return ctrlAdapter.FetchStatus(ctx, server, token)
 }
-func (rawUDPAdapter) DialUseStream(context.Context, string, string, string) (io.ReadWriteCloser, error) {
-	return nil, ErrNotImplemented
+
+func (a rawUDPAdapter) DialEndpoint(ctx context.Context, server, path string, query url.Values) (CtrlConn, error) {
+	ctrlAdapter, err := a.dialControlAdapter(ctx, server, query.Get("token"))
+	if err != nil {
+		return nil, err
+	}
+	return ctrlAdapter.DialEndpoint(ctx, server, path, query)
 }
-func (rawUDPAdapter) DialStream(context.Context, string, string, url.Values) (io.ReadWriteCloser, error) {
-	return nil, ErrNotImplemented
+
+func (rawUDPAdapter) DialUsePackets(ctx context.Context, server, service, token string) (PacketStream, error) {
+	return dialUDPPacketSession(ctx, server, udpPktOpenUse, udpOpenReq{
+		Token:   token,
+		Service: service,
+	}, "udp open use")
+}
+
+func (rawUDPAdapter) DialPackets(ctx context.Context, server, path string, query url.Values) (PacketStream, error) {
+	return dialUDPPacketSession(ctx, server, udpPktOpenData, udpOpenReq{
+		Token:  query.Get("token"),
+		ConnID: query.Get("conn_id"),
+	}, "udp open data")
+}
+
+func exchangeUDPReply(
+	ctx context.Context,
+	server string,
+	pktType byte,
+	req udpOpenReq,
+	attempts int,
+	attemptTimeout time.Duration,
+	label string,
+	keepOpen bool,
+) (net.Conn, udpOpenReply, [][]byte, error) {
+	pkt, err := encodeUDPControlPacket(pktType, req)
+	if err != nil {
+		return nil, udpOpenReply{}, nil, err
+	}
+
+	d := &net.Dialer{Timeout: attemptTimeout}
+	conn, err := d.DialContext(ctx, "udp", server)
+	if err != nil {
+		return nil, udpOpenReply{}, nil, err
+	}
+
+	stopWatch := make(chan struct{})
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
+	stopWatcher := func() {
+		close(stopWatch)
+		watchWG.Wait()
+	}
+	cleanup := func() {
+		stopWatcher()
+		_ = conn.Close()
+	}
+
+	buf := make([]byte, udpDataHeaderSize+maxUDPPacketBytes)
+	var (
+		lastErr   error
+		earlyData [][]byte
+	)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			cleanup()
+			return nil, udpOpenReply{}, nil, ctx.Err()
+		}
+		attemptDeadline := time.Now().Add(attemptTimeout)
+		if err := conn.SetWriteDeadline(attemptDeadline); err != nil {
+			cleanup()
+			return nil, udpOpenReply{}, nil, err
+		}
+		if _, err := conn.Write(pkt); err != nil {
+			if ctx.Err() != nil {
+				cleanup()
+				return nil, udpOpenReply{}, nil, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if err := conn.SetReadDeadline(attemptDeadline); err != nil {
+			cleanup()
+			return nil, udpOpenReply{}, nil, err
+		}
+		for {
+			n, rerr := conn.Read(buf)
+			if rerr != nil {
+				if ctx.Err() != nil {
+					cleanup()
+					return nil, udpOpenReply{}, nil, ctx.Err()
+				}
+				lastErr = rerr
+				break
+			}
+			replyType, body, ok := decodeUDPPacket(buf[:n])
+			if !ok {
+				continue
+			}
+			if replyType == udpPktData {
+				if keepOpen && len(earlyData) < 64 {
+					raw := make([]byte, len(body))
+					copy(raw, body)
+					earlyData = append(earlyData, raw)
+				}
+				continue
+			}
+			if replyType != pktType && replyType != udpPktError {
+				continue
+			}
+			reply, decErr := decodeUDPControlReply(body)
+			if decErr != nil {
+				continue
+			}
+			if reply.ReqID != "" && reply.ReqID != req.ReqID {
+				continue
+			}
+			if err := checkReplyOp(reply.Op, reply.Error, label); err != nil {
+				cleanup()
+				return nil, udpOpenReply{}, nil, err
+			}
+			if !keepOpen {
+				cleanup()
+				return nil, reply, nil, nil
+			}
+			stopWatcher()
+			return conn, reply, earlyData, nil
+		}
+	}
+
+	cleanup()
+	if lastErr == nil {
+		lastErr = fmt.Errorf("%s timed out", label)
+	}
+	return nil, udpOpenReply{}, nil, lastErr
+}
+
+func dialUDPPacketSession(ctx context.Context, server string, pktType byte, req udpOpenReq, label string) (PacketStream, error) {
+	reqID, err := generateHexToken(12)
+	if err != nil {
+		return nil, err
+	}
+	req.ReqID = reqID
+	conn, reply, earlyData, err := exchangeUDPReply(ctx, server, pktType, req, udpOpenRetryAttempts, udpOpenRetryTimeout, label, true)
+	if err != nil {
+		return nil, err
+	}
+	sid, sidErr := parseUDPSessionID(reply.SessionID)
+	if sidErr != nil {
+		_ = conn.Close()
+		return nil, sidErr
+	}
+	var early [][]byte
+	for _, raw := range earlyData {
+		pktSID, payload, ok := decodeUDPSessionPacket(raw)
+		if ok && pktSID == sid {
+			early = append(early, payload)
+		}
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return newUDPClientPacketStream(conn, sid, early), nil
+}
+
+type udpClientPacketStream struct {
+	conn      net.Conn
+	sid       [udpSessionIDSize]byte
+	early     [][]byte
+	done      chan struct{}
+	closeOnce sync.Once
+	readMu    sync.Mutex
+	writeMu   sync.Mutex
+	wg        sync.WaitGroup
+}
+
+var _ PacketStream = (*udpClientPacketStream)(nil)
+
+func newUDPClientPacketStream(conn net.Conn, sid [udpSessionIDSize]byte, early [][]byte) *udpClientPacketStream {
+	s := &udpClientPacketStream{
+		conn:  conn,
+		sid:   sid,
+		early: early,
+		done:  make(chan struct{}),
+	}
+	s.wg.Add(1)
+	go s.keepaliveLoop()
+	return s
+}
+
+func (s *udpClientPacketStream) keepaliveLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(udpClientKeepaliveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+			pkt, err := encodeUDPSessionPacket(udpPktKeepalive, s.sid, nil)
+			if err != nil {
+				_ = s.shutdown(false)
+				return
+			}
+			if err := s.writeRaw(pkt); err != nil {
+				_ = s.shutdown(false)
+				return
+			}
+		}
+	}
+}
+
+func (s *udpClientPacketStream) writeRaw(pkt []byte) error {
+	select {
+	case <-s.done:
+		return net.ErrClosed
+	default:
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(WriteTimeout))
+	_, err := s.conn.Write(pkt)
+	return err
+}
+
+func (s *udpClientPacketStream) WritePacket(pkt []byte) error {
+	frame, err := encodeUDPSessionPacket(udpPktData, s.sid, pkt)
+	if err != nil {
+		return err
+	}
+	return s.writeRaw(frame)
+}
+
+func (s *udpClientPacketStream) ReadPacket() ([]byte, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	if len(s.early) > 0 {
+		pkt := s.early[0]
+		s.early[0] = nil
+		s.early = s.early[1:]
+		return pkt, nil
+	}
+
+	buf := make([]byte, udpDataHeaderSize+maxUDPPacketBytes)
+	for {
+		select {
+		case <-s.done:
+			return nil, net.ErrClosed
+		default:
+		}
+		_ = s.conn.SetReadDeadline(time.Now().Add(udpSessionIdleTimeout))
+		n, err := s.conn.Read(buf)
+		if err != nil {
+			_ = s.shutdown(false)
+			return nil, err
+		}
+		pktType, body, ok := decodeUDPPacket(buf[:n])
+		if !ok {
+			continue
+		}
+		switch pktType {
+		case udpPktData:
+			sid, payload, ok := decodeUDPSessionPacket(body)
+			if !ok || sid != s.sid {
+				continue
+			}
+			out := make([]byte, len(payload))
+			copy(out, payload)
+			return out, nil
+		case udpPktKeepalive:
+			sid, _, ok := decodeUDPSessionPacket(body)
+			if !ok || sid != s.sid {
+				continue
+			}
+		case udpPktClose:
+			sid, _, ok := decodeUDPSessionPacket(body)
+			if !ok || sid != s.sid {
+				continue
+			}
+			_ = s.shutdown(false)
+			return nil, io.EOF
+		case udpPktError:
+			reply, decErr := decodeUDPControlReply(body)
+			_ = s.shutdown(false)
+			if decErr == nil && reply.Error != "" {
+				return nil, mapServerError(reply.Error)
+			}
+			return nil, io.EOF
+		}
+	}
+}
+
+func (s *udpClientPacketStream) shutdown(sendClose bool) error {
+	var err error
+	s.closeOnce.Do(func() {
+		close(s.done)
+		if sendClose {
+			if pkt, encErr := encodeUDPSessionPacket(udpPktClose, s.sid, nil); encErr == nil {
+				s.writeMu.Lock()
+				_ = s.conn.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = s.conn.Write(pkt)
+				s.writeMu.Unlock()
+			}
+		}
+		err = s.conn.Close()
+	})
+	return err
+}
+
+func (s *udpClientPacketStream) Close() error {
+	err := s.shutdown(true)
+	s.wg.Wait()
+	return err
 }
 
 // --- b2: WebSocket ws(s) ---
@@ -425,10 +814,13 @@ func (a wsAdapter) DialStream(ctx context.Context, server, path string, query ur
 	return a.dialWS(ctx, server, path, query)
 }
 
-func (a wsAdapter) DialUseStream(ctx context.Context, server, service, token string) (io.ReadWriteCloser, error) {
+func (a wsAdapter) dialUseWS(ctx context.Context, server, service, token string, kind ServiceKind) (*SafeWS, error) {
 	q := url.Values{}
 	q.Set("service", service)
 	q.Set("token", token)
+	if kind != "" {
+		q.Set("kind", string(kind))
+	}
 	sws, err := a.dialWS(ctx, server, "/use", q)
 	if err != nil {
 		return nil, err
@@ -451,6 +843,18 @@ func (a wsAdapter) DialUseStream(ctx context.Context, server, service, token str
 		_ = sws.Close()
 		return nil, fmt.Errorf("unexpected response op %q from /use", msg.Op)
 	}
+}
+
+func (a wsAdapter) DialUseStream(ctx context.Context, server, service, token string) (io.ReadWriteCloser, error) {
+	return a.dialUseWS(ctx, server, service, token, "")
+}
+
+func (a wsAdapter) DialUsePackets(ctx context.Context, server, service, token string) (PacketStream, error) {
+	return a.dialUseWS(ctx, server, service, token, KindUDP)
+}
+
+func (a wsAdapter) DialPackets(ctx context.Context, server, path string, query url.Values) (PacketStream, error) {
+	return a.dialWS(ctx, server, path, query)
 }
 
 // --- b3: HTTP(S) Long-Poll ---
@@ -588,6 +992,26 @@ func (a httpLongPollAdapter) DialStream(ctx context.Context, server, path string
 		return nil, err
 	}
 	return newLPClientConn(ctx, a, server, query.Get("token"), sess), nil
+}
+
+func (a httpLongPollAdapter) DialUsePackets(ctx context.Context, server, service, token string) (PacketStream, error) {
+	q := url.Values{}
+	q.Set("service", service)
+	q.Set("token", token)
+	q.Set("kind", string(KindUDP))
+	sess, err := a.openSession(ctx, server, "use", q)
+	if err != nil {
+		return nil, err
+	}
+	return newFramedPacketStream(newLPClientConn(ctx, a, server, token, sess)), nil
+}
+
+func (a httpLongPollAdapter) DialPackets(ctx context.Context, server, path string, query url.Values) (PacketStream, error) {
+	sess, err := a.openSession(ctx, server, "data", query)
+	if err != nil {
+		return nil, err
+	}
+	return newFramedPacketStream(newLPClientConn(ctx, a, server, query.Get("token"), sess)), nil
 }
 
 type lpClientConn struct {

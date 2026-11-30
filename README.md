@@ -1,6 +1,6 @@
 # morphtun
 
-A private TCP reverse tunnel written in Go — single binary, single public port, token-authenticated.
+A private TCP/UDP reverse tunnel written in Go — single binary, single public port, token-authenticated.
 
 ## Features
 
@@ -37,11 +37,12 @@ go build -o morphtun .
 morphtun server --port 33333 --token <TOKEN>
 ```
 
-2. **Expose a local service** from behind NAT (e.g., SSH):
+2. **Expose a local service** from behind NAT (e.g., SSH; pass `--udp` for UDP):
 
 ```sh
 morphtun config --server <host>:<port> --token <TOKEN>
 morphtun expose localhost:22
+# morphtun expose --udp localhost:5353
 ```
 
 3. **Use the service** from another machine:
@@ -57,7 +58,7 @@ Connect with `ssh -p 2222 user@127.0.0.1` (omit `[name]` on `expose` to auto-gen
 
 ```plain
 $ morphtun --help
-morphtun — private TCP tunnel over HTTP/WebSocket (v0.1)
+morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1)
 
 Usage:
   morphtun <command> [options]
@@ -65,8 +66,8 @@ Usage:
 Commands:
   config     Save server address and token (~/.morphtun/config.json)
   server     Run the public relay server
-  expose     Expose a local service through the server
-  use        Bind a local port to use an exposed service
+  expose     Expose a local TCP/UDP service through the server
+  use        Bind a local TCP/UDP port to use an exposed service
   status     Show server transport, online exposed services, and local use sessions
   help       Show help for morphtun or a subcommand
 
@@ -79,7 +80,7 @@ Subcommands:
 ```plain
 morphtun config    --server <domain:port> [--token <TOKEN>]
 morphtun server    [--token <TOKEN>] [--port <port>] [--cert <file>] [--key <file>]
-morphtun expose    [--transport <mode>] [name] <host:port|:port>
+morphtun expose    [--udp] [--transport <mode>] [name] <host:port|:port>
 morphtun use       [--transport <mode>] [name] [port]
 morphtun status    [--transport <mode>]
 ```

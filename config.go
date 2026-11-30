@@ -31,10 +31,11 @@ type Config struct {
 }
 
 type UseSession struct {
-	Service string `json:"service"`
-	Listen  string `json:"listen"`
-	Server  string `json:"server"`
-	PID     int    `json:"pid"`
+	Service string      `json:"service"`
+	Kind    ServiceKind `json:"kind,omitempty"`
+	Listen  string      `json:"listen"`
+	Server  string      `json:"server"`
+	PID     int         `json:"pid"`
 }
 
 var cfgMu sync.Mutex
@@ -149,6 +150,7 @@ func GetCachedTransport(cfg *Config, kind ServiceKind) string {
 	if cfg == nil {
 		return ""
 	}
+	kind = normalizeKind(kind)
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	if cfg.Transport == nil {
@@ -161,6 +163,7 @@ func SetCachedTransport(cfg *Config, kind ServiceKind, id string) error {
 	if cfg == nil {
 		return errors.New("config is nil")
 	}
+	kind = normalizeKind(kind)
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	if cfg.Transport == nil {
@@ -174,6 +177,7 @@ func ClearCachedTransportIfMatch(cfg *Config, kind ServiceKind, expectedID strin
 	if cfg == nil {
 		return false, errors.New("config is nil")
 	}
+	kind = normalizeKind(kind)
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	if cfg.Transport == nil {

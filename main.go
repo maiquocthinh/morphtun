@@ -293,7 +293,7 @@ func hasHelpFlag(args []string) bool {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "morphtun — private TCP tunnel over HTTP/WebSocket (v0.1)")
+	fmt.Fprintln(w, "morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  morphtun <command> [options]")
@@ -301,8 +301,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  config     Save server address and token (~/.morphtun/config.json)")
 	fmt.Fprintln(w, "  server     Run the public relay server")
-	fmt.Fprintln(w, "  expose     Expose a local service through the server")
-	fmt.Fprintln(w, "  use        Bind a local port to use an exposed service")
+	fmt.Fprintln(w, "  expose     Expose a local TCP/UDP service through the server")
+	fmt.Fprintln(w, "  use        Bind a local TCP/UDP port to use an exposed service")
 	fmt.Fprintln(w, "  status     Show server transport, online exposed services, and local use sessions")
 	fmt.Fprintln(w, "  help       Show help for morphtun or a subcommand")
 	fmt.Fprintln(w)
@@ -320,11 +320,11 @@ func printSubcommandUsage(w io.Writer, cmd string) error {
 		fmt.Fprintln(w, "Start the public morphtun relay server on one port.")
 		fmt.Fprintln(w, "Port order: --port -> SERVER_PORT -> PORT -> 8080.")
 	case "expose":
-		fmt.Fprintln(w, "Usage: morphtun expose [--transport <mode>] [name] <host:port|:port>")
-		fmt.Fprintln(w, "Expose a local TCP service through the configured server.")
+		fmt.Fprintln(w, "Usage: morphtun expose [--udp] [--transport <mode>] [name] <host:port|:port>")
+		fmt.Fprintln(w, "Expose a local TCP or UDP service through the configured server.")
 	case "use":
 		fmt.Fprintln(w, "Usage: morphtun use [--transport <mode>] [name] [port]")
-		fmt.Fprintln(w, "Listen on 127.0.0.1:<port> and forward traffic to an exposed service.")
+		fmt.Fprintln(w, "Listen on 127.0.0.1:<port> and forward TCP/UDP traffic to an exposed service.")
 	case "status":
 		fmt.Fprintln(w, "Usage: morphtun status [--transport <mode>]")
 		fmt.Fprintln(w, "Show server transport cache, online exposed services, and local use sessions.")

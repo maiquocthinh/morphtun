@@ -102,7 +102,7 @@ func printStatusReport(
 			if !svc.ConnectedAt.IsZero() {
 				connected = svc.ConnectedAt.UTC().Format(time.RFC3339)
 			}
-			fmt.Printf("  - %s (source_port: %d, connected_at: %s)\n", svc.Name, svc.SourcePort, connected)
+			fmt.Printf("  - %s (source_port: %d, connected_at: %s) [%s]\n", svc.Name, svc.SourcePort, connected, normalizeKind(svc.Kind))
 		}
 	}
 
@@ -115,7 +115,7 @@ func printStatusReport(
 		fmt.Println("  (none)")
 	default:
 		for _, sess := range sessions {
-			fmt.Printf("  - %s -> %s (server: %s, pid: %d)\n", sess.Service, sess.Listen, sess.Server, sess.PID)
+			fmt.Printf("  - %s -> %s (server: %s, pid: %d) [%s]\n", sess.Service, sess.Listen, sess.Server, sess.PID, normalizeKind(sess.Kind))
 		}
 	}
 }

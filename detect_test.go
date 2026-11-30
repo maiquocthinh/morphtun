@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,7 +17,7 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	const token = "detect-token-1"
 	rs := startTestServer(t, token)
 
-	// Verify matrix filtering: rawUDP is not implemented; rawTCP and httpLP are.
+	// Verify matrix filtering: rawUDP is excluded for KindTCP; rawTCP is excluded for KindUDP.
 	tcpAdapters := adaptersForKind(KindTCP)
 	if len(tcpAdapters) != 5 {
 		t.Fatalf("expected 5 adapters for KindTCP (excluding rawUDP), got %d", len(tcpAdapters))
@@ -22,9 +26,6 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 		if a.ID() == "udp" {
 			t.Fatal("KindTCP must not include rawUDPAdapter")
 		}
-	}
-	// b1(tcp), b2(wss,ws), b3(https,http) all Implemented() == true for KindTCP.
-	for _, a := range tcpAdapters {
 		if !a.Implemented() {
 			t.Fatalf("adapter %s (%s) should be Implemented() for KindTCP", a.ID(), a.Tier())
 		}
@@ -37,6 +38,9 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	for _, a := range udpAdapters {
 		if a.ID() == "tcp" {
 			t.Fatal("KindUDP must not include rawTCPAdapter")
+		}
+		if !a.Implemented() {
+			t.Fatalf("adapter %s (%s) should be Implemented() for KindUDP", a.ID(), a.Tier())
 		}
 	}
 
@@ -56,7 +60,6 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 		t.Fatalf("got adapter %s (%s), want tcp (b1)", adapter.ID(), adapter.Tier())
 	}
 
-	// Verify cache was persisted on disk.
 	reloaded, err := LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
@@ -65,19 +68,19 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 		t.Fatalf("persisted tcp cache = %q, want tcp", got)
 	}
 
-	// KindUDP skips b1 (udp unimplemented) and picks ws(s):tls.
+	// KindUDP picks b1 ("udp") when UDP is reachable.
 	udpAdapter, err := ResolveTransport(ctx, reloaded, KindUDP, "")
 	if err != nil {
 		t.Fatalf("ResolveTransport KindUDP: %v", err)
 	}
-	if udpAdapter.ID() != "ws(s):tls" {
-		t.Fatalf("got udp adapter %s, want ws(s):tls", udpAdapter.ID())
+	if udpAdapter.ID() != "udp" || udpAdapter.Tier() != "b1" {
+		t.Fatalf("got udp adapter %s (%s), want udp (b1)", udpAdapter.ID(), udpAdapter.Tier())
 	}
 	reloaded, err = LoadConfig()
 	if err != nil {
 		t.Fatalf("LoadConfig 2: %v", err)
 	}
-	if GetCachedTransport(reloaded, KindTCP) != "tcp" || GetCachedTransport(reloaded, KindUDP) != "ws(s):tls" {
+	if GetCachedTransport(reloaded, KindTCP) != "tcp" || GetCachedTransport(reloaded, KindUDP) != "udp" {
 		t.Fatalf("unexpected transport cache map: %+v", reloaded.Transport)
 	}
 }
@@ -338,5 +341,206 @@ func TestOverrideDoesNotProbeTwiceOrClearCacheOnFailure(t *testing.T) {
 	}
 	if got := GetCachedTransport(reloaded, KindTCP); got != "ws(s):plain" {
 		t.Fatalf("--transport override modified cache to %q, want ws(s):plain", got)
+	}
+}
+
+func TestDetectUDPFallbackChain(t *testing.T) {
+	t.Run("udp_blocked_falls_back_to_wss", func(t *testing.T) {
+		setupTempHome(t)
+		const token = "udp-fallback-wss"
+		rs := startTestServer(t, token)
+		proxyAddr := startUDPBlockedProxy(t, rs.addr)
+
+		cfg, err := ConfigureServer(proxyAddr, token, true, true)
+		if err != nil {
+			t.Fatalf("ConfigureServer: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		adapter, err := ResolveTransport(ctx, cfg, KindUDP, "")
+		if err != nil {
+			t.Fatalf("ResolveTransport KindUDP: %v", err)
+		}
+		if adapter.ID() != "ws(s):tls" || adapter.Tier() != "b2" {
+			t.Fatalf("got %s (%s), want ws(s):tls (b2)", adapter.ID(), adapter.Tier())
+		}
+
+		reloaded, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := GetCachedTransport(reloaded, KindUDP); got != "ws(s):tls" {
+			t.Fatalf("cached udp transport = %q, want ws(s):tls", got)
+		}
+	})
+
+	t.Run("udp_and_tls_blocked_falls_back_to_ws", func(t *testing.T) {
+		setupTempHome(t)
+		const token = "udp-fallback-ws"
+		rs := startTestServer(t, token)
+		tlsBlocked := startTLSBlockingProxy(t, rs.addr)
+		proxyAddr := startUDPBlockedProxy(t, tlsBlocked)
+
+		cfg, err := ConfigureServer(proxyAddr, token, true, true)
+		if err != nil {
+			t.Fatalf("ConfigureServer: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		adapter, err := ResolveTransport(ctx, cfg, KindUDP, "")
+		if err != nil {
+			t.Fatalf("ResolveTransport KindUDP: %v", err)
+		}
+		if adapter.ID() != "ws(s):plain" || adapter.Tier() != "b2" {
+			t.Fatalf("got %s (%s), want ws(s):plain (b2)", adapter.ID(), adapter.Tier())
+		}
+
+		reloaded, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := GetCachedTransport(reloaded, KindUDP); got != "ws(s):plain" {
+			t.Fatalf("cached udp transport = %q, want ws(s):plain", got)
+		}
+	})
+
+	t.Run("udp_blocked_and_upgrade_stripped_falls_back_to_http", func(t *testing.T) {
+		setupTempHome(t)
+		const token = "udp-fallback-http"
+		rs := startTestServer(t, token)
+		upgradeStripped := startUpgradeStrippingProxy(t, rs.addr)
+		proxyAddr := startUDPBlockedProxy(t, upgradeStripped)
+
+		cfg, err := ConfigureServer(proxyAddr, token, true, true)
+		if err != nil {
+			t.Fatalf("ConfigureServer: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		adapter, err := ResolveTransport(ctx, cfg, KindUDP, "")
+		if err != nil {
+			t.Fatalf("ResolveTransport KindUDP: %v", err)
+		}
+		if adapter.Tier() != "b3" || !strings.HasPrefix(adapter.ID(), "http(s):") {
+			t.Fatalf("got %s (%s), want b3 http(s)", adapter.ID(), adapter.Tier())
+		}
+
+		reloaded, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if got := GetCachedTransport(reloaded, KindUDP); got != adapter.ID() {
+			t.Fatalf("cached udp transport = %q, want %q", got, adapter.ID())
+		}
+	})
+}
+
+func TestDetectUDPDoesNotFallbackOnUnauthorized(t *testing.T) {
+	setupTempHome(t)
+	rs := startTestServer(t, "correct-token")
+
+	tcpLn, udpPC, _ := bindMatchingTCPAndUDP(t)
+
+	var (
+		udpProbes atomic.Int32
+		tcpConns  atomic.Int32
+		wg        sync.WaitGroup
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, udpMaxControlBytes+udpHeaderSize+64)
+		for {
+			n, clientAddr, err := udpPC.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			udpProbes.Add(1)
+			up, err := net.DialTimeout("udp", rs.addr, 2*time.Second)
+			if err != nil {
+				continue
+			}
+			_ = up.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := up.Write(buf[:n]); err == nil {
+				rn, rerr := up.Read(buf)
+				if rerr == nil && rn > 0 {
+					_, _ = udpPC.WriteTo(buf[:rn], clientAddr)
+				}
+			}
+			_ = up.Close()
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			tcpConns.Add(1)
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				up, err := net.DialTimeout("tcp", rs.addr, 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				var copyWG sync.WaitGroup
+				copyWG.Add(2)
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(up, conn)
+				}()
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(conn, up)
+				}()
+				copyWG.Wait()
+			}(c)
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = udpPC.Close()
+		_ = tcpLn.Close()
+		wg.Wait()
+	})
+
+	cfg, err := ConfigureServer(tcpLn.Addr().String(), "wrong-token", true, true)
+	if err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, err = ResolveTransport(ctx, cfg, KindUDP, "")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("ResolveTransport KindUDP with wrong token err = %v, want ErrUnauthorized", err)
+	}
+	if got := udpProbes.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 UDP probe before stopping on 401, got %d", got)
+	}
+	if got := tcpConns.Load(); got != 0 {
+		t.Fatalf("expected 0 TCP fallback connections after UDP 401, got %d", got)
+	}
+
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := GetCachedTransport(reloaded, KindUDP); got != "" {
+		t.Fatalf("unauthorized UDP probe must not cache transport, got %q", got)
 	}
 }

@@ -39,23 +39,49 @@ type ServerOptions struct {
 
 type registeredService struct {
 	ctrl        CtrlConn
+	kind        ServiceKind
 	sourcePort  int
 	connectedAt time.Time
 }
 
-type pendingSlot struct {
-	mu     sync.Mutex
-	closed bool
-	ready  chan io.ReadWriteCloser
+type bridgedConn struct {
+	stream io.ReadWriteCloser
+	packet PacketStream
 }
 
-func newPendingSlot() *pendingSlot {
-	return &pendingSlot{
-		ready: make(chan io.ReadWriteCloser, 1),
+func (b bridgedConn) untrack(s *tunnelServer) {
+	if b.stream != nil {
+		s.untrackConn(b.stream)
+	}
+	if b.packet != nil {
+		s.untrackConn(b.packet)
 	}
 }
 
-func (p *pendingSlot) deliver(conn io.ReadWriteCloser) bool {
+func (b bridgedConn) close() {
+	if b.packet != nil {
+		_ = b.packet.Close()
+	}
+	if b.stream != nil {
+		_ = b.stream.Close()
+	}
+}
+
+type pendingSlot struct {
+	kind   ServiceKind
+	mu     sync.Mutex
+	closed bool
+	ready  chan bridgedConn
+}
+
+func newPendingSlot(kind ServiceKind) *pendingSlot {
+	return &pendingSlot{
+		kind:  normalizeKind(kind),
+		ready: make(chan bridgedConn, 1),
+	}
+}
+
+func (p *pendingSlot) deliver(conn bridgedConn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -70,7 +96,7 @@ func (p *pendingSlot) deliver(conn io.ReadWriteCloser) bool {
 	}
 }
 
-func (p *pendingSlot) cancel() io.ReadWriteCloser {
+func (p *pendingSlot) cancel() (bridgedConn, bool) {
 	p.mu.Lock()
 	if !p.closed {
 		p.closed = true
@@ -81,11 +107,11 @@ func (p *pendingSlot) cancel() io.ReadWriteCloser {
 	select {
 	case conn, ok := <-p.ready:
 		if ok {
-			return conn
+			return conn, true
 		}
 	default:
 	}
-	return nil
+	return bridgedConn{}, false
 }
 
 type tunnelServer struct {
@@ -93,12 +119,15 @@ type tunnelServer struct {
 	token    string
 	upgrader websocket.Upgrader
 
-	mu          sync.Mutex
-	closing     bool
-	registry    map[string]*registeredService
-	pending     map[string]*pendingSlot
-	activeConns map[io.Closer]struct{}
-	lpSessions  map[string]*lpSession
+	mu             sync.Mutex
+	closing        bool
+	registry       map[string]*registeredService
+	pending        map[string]*pendingSlot
+	activeConns    map[io.Closer]struct{}
+	lpSessions     map[string]*lpSession
+	udpSessions    map[[udpSessionIDSize]byte]*udpServerSession
+	udpReqCache    map[string]udpReqCacheEntry
+	udpReqInflight map[string]struct{}
 
 	wg sync.WaitGroup
 }
@@ -111,10 +140,13 @@ func newTunnelServer(ctx context.Context, token string) *tunnelServer {
 			HandshakeTimeout: 10 * time.Second,
 			CheckOrigin:      func(*http.Request) bool { return true },
 		},
-		registry:    make(map[string]*registeredService),
-		pending:     make(map[string]*pendingSlot),
-		activeConns: make(map[io.Closer]struct{}),
-		lpSessions:  make(map[string]*lpSession),
+		registry:       make(map[string]*registeredService),
+		pending:        make(map[string]*pendingSlot),
+		activeConns:    make(map[io.Closer]struct{}),
+		lpSessions:     make(map[string]*lpSession),
+		udpSessions:    make(map[[udpSessionIDSize]byte]*udpServerSession),
+		udpReqCache:    make(map[string]udpReqCacheEntry),
+		udpReqInflight: make(map[string]struct{}),
 	}
 }
 
@@ -141,6 +173,15 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 	baseLn, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
 		return fmt.Errorf("listen :%d: %w", port, err)
+	}
+
+	actualPort := port
+	if tcpAddr, ok := baseLn.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		actualPort = tcpAddr.Port
+	}
+	udpLn, udpErr := net.ListenPacket("udp", ":"+strconv.Itoa(actualPort))
+	if udpErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: udp listen :%d failed: %v\n", actualPort, udpErr)
 	}
 
 	mux := newPeekMux(baseLn)
@@ -195,6 +236,10 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 			go srv.serveRaw(conn)
 		}
 	}()
+	if udpLn != nil {
+		srv.wg.Add(1)
+		go srv.serveUDPLoop(udpLn)
+	}
 
 	var runErr error
 	select {
@@ -203,6 +248,9 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 	}
 
 	srv.closeAll()
+	if udpLn != nil {
+		_ = udpLn.Close()
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -356,9 +404,9 @@ func (s *tunnelServer) failPending(connID string) {
 	}
 	s.mu.Unlock()
 	if ok {
-		if conn := slot.cancel(); conn != nil {
-			s.untrackConn(conn)
-			_ = conn.Close()
+		if bc, delivered := slot.cancel(); delivered {
+			bc.untrack(s)
+			bc.close()
 		}
 	}
 }
@@ -385,12 +433,21 @@ func (s *tunnelServer) closeAll() {
 	for id := range s.lpSessions {
 		delete(s.lpSessions, id)
 	}
+	for sid := range s.udpSessions {
+		delete(s.udpSessions, sid)
+	}
+	for key := range s.udpReqCache {
+		delete(s.udpReqCache, key)
+	}
+	for key := range s.udpReqInflight {
+		delete(s.udpReqInflight, key)
+	}
 	s.mu.Unlock()
 
 	for _, slot := range slots {
-		if conn := slot.cancel(); conn != nil {
-			s.untrackConn(conn)
-			_ = conn.Close()
+		if bc, delivered := slot.cancel(); delivered {
+			bc.untrack(s)
+			bc.close()
 		}
 	}
 	for _, ctrl := range ctrls {
@@ -407,6 +464,7 @@ func (s *tunnelServer) collectServices() []ServiceInfo {
 	for name, entry := range s.registry {
 		services = append(services, ServiceInfo{
 			Name:        name,
+			Kind:        normalizeKind(entry.kind),
 			SourcePort:  entry.sourcePort,
 			ConnectedAt: entry.connectedAt,
 		})
@@ -453,12 +511,38 @@ func (s *tunnelServer) lookupService(service string) (*registeredService, string
 	return entry, ""
 }
 
+func parseServiceKind(raw string) (ServiceKind, error) {
+	k := normalizeKind(ServiceKind(raw))
+	if k != KindTCP && k != KindUDP {
+		return "", fmt.Errorf("invalid kind %q (expected tcp or udp)", raw)
+	}
+	return k, nil
+}
+
+func parseOptionalKind(raw string) (ServiceKind, bool, error) {
+	if raw == "" {
+		return "", false, nil
+	}
+	k, err := parseServiceKind(raw)
+	if err != nil {
+		return "", false, err
+	}
+	return k, true, nil
+}
+
+func matchOptionalKind(reqKind ServiceKind, hasKind bool, expected ServiceKind) error {
+	if hasKind && reqKind != normalizeKind(expected) {
+		return errors.New("service kind mismatch")
+	}
+	return nil
+}
+
 func (s *tunnelServer) openPending(service string, entry *registeredService) (string, *pendingSlot, string) {
 	connID, err := generateHexToken(16)
 	if err != nil {
 		return "", nil, "generate conn id"
 	}
-	slot := newPendingSlot()
+	slot := newPendingSlot(entry.kind)
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -507,6 +591,11 @@ func (s *tunnelServer) handleExpose(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	kind, err := parseServiceKind(r.URL.Query().Get("kind"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	port, err := parsePortInt(r.URL.Query().Get("port"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -529,6 +618,7 @@ func (s *tunnelServer) handleExpose(w http.ResponseWriter, r *http.Request) {
 
 	entry := &registeredService{
 		ctrl:        sws,
+		kind:        kind,
 		sourcePort:  port,
 		connectedAt: time.Now().UTC(),
 	}
@@ -556,6 +646,7 @@ func (s *tunnelServer) handleUse(w http.ResponseWriter, r *http.Request) {
 	defer s.wg.Done()
 
 	service := r.URL.Query().Get("service")
+	rawKind := r.URL.Query().Get("kind")
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -579,12 +670,22 @@ func (s *tunnelServer) handleUse(w http.ResponseWriter, r *http.Request) {
 		_ = userWS.WriteCtrl(CtrlMsg{Op: OpError, Error: err.Error()})
 		return
 	}
+	reqKind, hasKind, err := parseOptionalKind(rawKind)
+	if err != nil {
+		_ = userWS.WriteCtrl(CtrlMsg{Op: OpError, Error: err.Error()})
+		return
+	}
 
 	entry, errMsg := s.lookupService(service)
 	if entry == nil {
 		if errMsg != "" {
 			_ = userWS.WriteCtrl(CtrlMsg{Op: OpError, Service: service, Error: errMsg})
 		}
+		return
+	}
+	kind := normalizeKind(entry.kind)
+	if err := matchOptionalKind(reqKind, hasKind, kind); err != nil {
+		_ = userWS.WriteCtrl(CtrlMsg{Op: OpError, Service: service, Error: err.Error()})
 		return
 	}
 
@@ -601,13 +702,13 @@ func (s *tunnelServer) handleUse(w http.ResponseWriter, r *http.Request) {
 	timer := time.NewTimer(BridgeWaitTimeout)
 	defer timer.Stop()
 
-	var dataWS io.ReadWriteCloser
+	var dataConn bridgedConn
 	select {
-	case ws, ok := <-slot.ready:
-		if !ok || ws == nil {
+	case c, ok := <-slot.ready:
+		if !ok {
 			return
 		}
-		dataWS = ws
+		dataConn = c
 	case <-timer.C:
 		cleanupPending()
 		return
@@ -620,15 +721,25 @@ func (s *tunnelServer) handleUse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
-		s.untrackConn(dataWS)
-		_ = dataWS.Close()
+		dataConn.untrack(s)
+		dataConn.close()
 	}()
 
 	if s.ctx.Err() != nil {
 		return
 	}
 
-	Bridge(s.ctx, userWS, dataWS)
+	if kind == KindUDP {
+		if dataConn.packet == nil {
+			return
+		}
+		BridgePackets(s.ctx, userWS, dataConn.packet, udpSessionIdleTimeout)
+		return
+	}
+	if dataConn.stream == nil {
+		return
+	}
+	Bridge(s.ctx, userWS, dataConn.stream)
 }
 
 func (s *tunnelServer) handleData(w http.ResponseWriter, r *http.Request) {
@@ -636,6 +747,7 @@ func (s *tunnelServer) handleData(w http.ResponseWriter, r *http.Request) {
 	defer s.wg.Done()
 
 	connID := r.URL.Query().Get("conn_id")
+	rawKind := r.URL.Query().Get("kind")
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		if connID != "" {
@@ -655,9 +767,32 @@ func (s *tunnelServer) handleData(w http.ResponseWriter, r *http.Request) {
 		_ = dataWS.Close()
 		return
 	}
+	reqKind, hasKind, err := parseOptionalKind(rawKind)
+	if err != nil {
+		s.untrackConn(dataWS)
+		_ = dataWS.Close()
+		return
+	}
 
 	slot, ok := s.popPending(connID)
-	if !ok || !slot.deliver(dataWS) {
+	if !ok {
+		s.untrackConn(dataWS)
+		_ = dataWS.Close()
+		return
+	}
+	if err := matchOptionalKind(reqKind, hasKind, slot.kind); err != nil {
+		s.untrackConn(dataWS)
+		_ = dataWS.Close()
+		return
+	}
+
+	var bc bridgedConn
+	if normalizeKind(slot.kind) == KindUDP {
+		bc = bridgedConn{packet: dataWS}
+	} else {
+		bc = bridgedConn{stream: dataWS}
+	}
+	if !slot.deliver(bc) {
 		s.untrackConn(dataWS)
 		_ = dataWS.Close()
 		return
@@ -768,6 +903,12 @@ func (s *tunnelServer) serveRawExpose(conn net.Conn, req rawRequest) {
 		_ = conn.Close()
 		return
 	}
+	kind, err := parseServiceKind(string(req.Kind))
+	if err != nil {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
+		_ = conn.Close()
+		return
+	}
 	port, err := parsePortInt(req.Port)
 	if err != nil {
 		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
@@ -792,6 +933,7 @@ func (s *tunnelServer) serveRawExpose(conn net.Conn, req rawRequest) {
 
 	entry := &registeredService{
 		ctrl:        rc,
+		kind:        kind,
 		sourcePort:  port,
 		connectedAt: time.Now().UTC(),
 	}
@@ -826,12 +968,26 @@ func (s *tunnelServer) serveRawUse(conn net.Conn, req rawRequest) {
 		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
 		return
 	}
+	reqKind, hasKind, err := parseOptionalKind(string(req.Kind))
+	if err != nil {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
+		return
+	}
 
 	entry, errMsg := s.lookupService(service)
 	if entry == nil {
 		if errMsg != "" {
 			_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Service: service, Error: errMsg})
 		}
+		return
+	}
+	kind := normalizeKind(entry.kind)
+	if kind == KindUDP {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Service: service, Error: "raw TCP cannot carry UDP service"})
+		return
+	}
+	if err := matchOptionalKind(reqKind, hasKind, kind); err != nil {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Service: service, Error: err.Error()})
 		return
 	}
 
@@ -848,10 +1004,10 @@ func (s *tunnelServer) serveRawUse(conn net.Conn, req rawRequest) {
 	timer := time.NewTimer(BridgeWaitTimeout)
 	defer timer.Stop()
 
-	var dataConn io.ReadWriteCloser
+	var dataConn bridgedConn
 	select {
 	case c, ok := <-slot.ready:
-		if !ok || c == nil {
+		if !ok {
 			return
 		}
 		dataConn = c
@@ -864,20 +1020,26 @@ func (s *tunnelServer) serveRawUse(conn net.Conn, req rawRequest) {
 	}
 
 	defer func() {
-		s.untrackConn(dataConn)
-		_ = dataConn.Close()
+		dataConn.untrack(s)
+		dataConn.close()
 	}()
 
-	if s.ctx.Err() != nil {
+	if s.ctx.Err() != nil || dataConn.stream == nil {
 		return
 	}
 
-	Bridge(s.ctx, conn, dataConn)
+	Bridge(s.ctx, conn, dataConn.stream)
 }
 
 func (s *tunnelServer) serveRawData(conn net.Conn, req rawRequest) {
 	connID := req.ConnID
 	if connID == "" {
+		s.releaseRawConn(conn)
+		return
+	}
+	reqKind, hasKind, err := parseOptionalKind(string(req.Kind))
+	if err != nil {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
 		s.releaseRawConn(conn)
 		return
 	}
@@ -887,13 +1049,23 @@ func (s *tunnelServer) serveRawData(conn net.Conn, req rawRequest) {
 		s.releaseRawConn(conn)
 		return
 	}
+	if normalizeKind(slot.kind) == KindUDP {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: "raw TCP cannot carry UDP service"})
+		s.releaseRawConn(conn)
+		return
+	}
+	if err := matchOptionalKind(reqKind, hasKind, slot.kind); err != nil {
+		_ = writeRawCtrlLine(conn, CtrlMsg{Op: OpError, Error: err.Error()})
+		s.releaseRawConn(conn)
+		return
+	}
 
 	if err := writeRawCtrlLine(conn, CtrlMsg{Op: OpOK}); err != nil {
 		s.releaseRawConn(conn)
 		return
 	}
 
-	if !slot.deliver(conn) {
+	if !slot.deliver(bridgedConn{stream: conn}) {
 		s.releaseRawConn(conn)
 		return
 	}
@@ -1086,6 +1258,11 @@ func (s *tunnelServer) lpOpenExpose(w http.ResponseWriter, r *http.Request) {
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
 		return
 	}
+	kind, err := parseServiceKind(r.URL.Query().Get("kind"))
+	if err != nil {
+		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
+		return
+	}
 	port, err := parsePortInt(r.URL.Query().Get("port"))
 	if err != nil {
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
@@ -1103,6 +1280,7 @@ func (s *tunnelServer) lpOpenExpose(w http.ResponseWriter, r *http.Request) {
 
 	entry := &registeredService{
 		ctrl:        ctrlSess,
+		kind:        kind,
 		sourcePort:  port,
 		connectedAt: time.Now().UTC(),
 	}
@@ -1144,6 +1322,11 @@ func (s *tunnelServer) lpOpenUse(w http.ResponseWriter, r *http.Request) {
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
 		return
 	}
+	reqKind, hasKind, err := parseOptionalKind(r.URL.Query().Get("kind"))
+	if err != nil {
+		writeLPReply(w, lpOpenReply{Op: OpError, Service: service, Error: err.Error()})
+		return
+	}
 
 	entry, errMsg := s.lookupService(service)
 	if entry == nil {
@@ -1151,6 +1334,11 @@ func (s *tunnelServer) lpOpenUse(w http.ResponseWriter, r *http.Request) {
 			errMsg = "server is shutting down"
 		}
 		writeLPReply(w, lpOpenReply{Op: OpError, Service: service, Error: errMsg})
+		return
+	}
+	kind := normalizeKind(entry.kind)
+	if err := matchOptionalKind(reqKind, hasKind, kind); err != nil {
+		writeLPReply(w, lpOpenReply{Op: OpError, Service: service, Error: err.Error()})
 		return
 	}
 
@@ -1171,10 +1359,10 @@ func (s *tunnelServer) lpOpenUse(w http.ResponseWriter, r *http.Request) {
 	timer := time.NewTimer(BridgeWaitTimeout)
 	defer timer.Stop()
 
-	var dataConn io.ReadWriteCloser
+	var dataConn bridgedConn
 	select {
 	case c, ok := <-slot.ready:
-		if !ok || c == nil {
+		if !ok {
 			userSess.Close()
 			writeLPReply(w, lpOpenReply{Op: OpError, Service: service, Error: "connection setup aborted"})
 			return
@@ -1204,10 +1392,23 @@ func (s *tunnelServer) lpOpenUse(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.wg.Done()
 		defer func() {
-			s.untrackConn(dataConn)
-			_ = dataConn.Close()
+			dataConn.untrack(s)
+			dataConn.close()
 		}()
-		Bridge(s.ctx, userSess, dataConn)
+		if kind == KindUDP {
+			if dataConn.packet == nil {
+				_ = userSess.Close()
+				return
+			}
+			userPkt := newFramedPacketStream(userSess)
+			BridgePackets(s.ctx, userPkt, dataConn.packet, udpSessionIdleTimeout)
+			return
+		}
+		if dataConn.stream == nil {
+			_ = userSess.Close()
+			return
+		}
+		Bridge(s.ctx, userSess, dataConn.stream)
 	}()
 
 	writeLPReply(w, lpOpenReply{Op: OpOK, SID: userSess.id, Service: service})
@@ -1219,10 +1420,20 @@ func (s *tunnelServer) lpOpenData(w http.ResponseWriter, r *http.Request) {
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: "missing conn_id parameter"})
 		return
 	}
+	reqKind, hasKind, err := parseOptionalKind(r.URL.Query().Get("kind"))
+	if err != nil {
+		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
+		return
+	}
 
 	slot, ok := s.popPending(connID)
 	if !ok {
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: "no pending connection for conn_id"})
+		return
+	}
+	slotKind := normalizeKind(slot.kind)
+	if err := matchOptionalKind(reqKind, hasKind, slotKind); err != nil {
+		writeLPReply(w, lpOpenReply{Op: OpError, Error: err.Error()})
 		return
 	}
 
@@ -1232,8 +1443,14 @@ func (s *tunnelServer) lpOpenData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !slot.deliver(sess) {
-		sess.Close()
+	var bc bridgedConn
+	if slotKind == KindUDP {
+		bc = bridgedConn{packet: newFramedPacketStream(sess)}
+	} else {
+		bc = bridgedConn{stream: sess}
+	}
+	if !slot.deliver(bc) {
+		bc.close()
 		writeLPReply(w, lpOpenReply{Op: OpError, Error: "pending connection already delivered"})
 		return
 	}

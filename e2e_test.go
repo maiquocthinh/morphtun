@@ -902,7 +902,7 @@ func TestE2ETwoServicesSameSourcePortDisambiguatedByName(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = runExposeControlSession(ctx, ctrl, adapter, &Config{Server: rs.addr, Token: token}, target, &wg)
+			_ = runExposeControlSession(ctx, ctrl, func() TransportAdapter { return adapter }, nil, "", &Config{Server: rs.addr, Token: token}, KindTCP, target, &wg)
 		}()
 		t.Cleanup(func() {
 			cancel()
@@ -1112,5 +1112,475 @@ func TestE2ECrossTierExposeB1UseB2(t *testing.T) {
 	}
 	if !bytes.Equal(got, msg) {
 		t.Fatalf("got %q, want %q", got, msg)
+	}
+}
+
+func startUDPTunnelPair(t *testing.T, exposeTransport, useTransport, targetAddr string) (serverAddr, useAddr string) {
+	t.Helper()
+	setupTempHome(t)
+	forceNonTTYStdin(t)
+
+	const token = "e2e-udp-token"
+	rs := startTestServer(t, token)
+
+	if _, err := ConfigureServer(rs.addr, token, true, true); err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	expCtx, expCancel := context.WithCancel(context.Background())
+	expDone := make(chan error, 1)
+	expArgs := []string{"--udp"}
+	if exposeTransport != "" {
+		expArgs = append(expArgs, "--transport", exposeTransport)
+	}
+	expArgs = append(expArgs, targetAddr)
+	go func() {
+		expDone <- RunExpose(expCtx, expArgs)
+	}()
+	t.Cleanup(func() {
+		expCancel()
+		if err := <-expDone; err != nil {
+			t.Errorf("RunExpose exit err: %v", err)
+		}
+	})
+
+	useTLSStatus := exposeTransport == "" || exposeTransport == "wss" || exposeTransport == "https"
+	svc := waitForSingleServiceOnline(t, rs.addr, token, useTLSStatus, 10*time.Second)
+	if svc.Kind != KindUDP {
+		t.Fatalf("expected service kind %q, got %q", KindUDP, svc.Kind)
+	}
+
+	usePort := reserveFreePort(t)
+	useAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+	useCtx, useCancel := context.WithCancel(context.Background())
+	useDone := make(chan error, 1)
+	var useArgs []string
+	if useTransport != "" {
+		useArgs = append(useArgs, "--transport", useTransport)
+	}
+	useArgs = append(useArgs, strconv.Itoa(usePort))
+	go func() {
+		useDone <- RunUse(useCtx, useArgs)
+	}()
+	t.Cleanup(func() {
+		useCancel()
+		if err := <-useDone; err != nil {
+			t.Errorf("RunUse exit err: %v", err)
+		}
+	})
+
+	waitForUDPEchoReady(t, useAddr, 10*time.Second)
+	return rs.addr, useAddr
+}
+
+func TestE2EUDPTunnelAllTiers(t *testing.T) {
+	cases := []struct {
+		name      string
+		transport string
+		wantCache string
+		deadline  time.Duration
+	}{
+		{name: "b1_auto", transport: "", wantCache: "udp", deadline: 10 * time.Second},
+		{name: "b1_udp", transport: "udp", wantCache: "", deadline: 10 * time.Second},
+		{name: "b2_wss", transport: "wss", wantCache: "", deadline: 10 * time.Second},
+		{name: "b2_ws", transport: "ws", wantCache: "", deadline: 10 * time.Second},
+		{name: "b3_http", transport: "http", wantCache: "", deadline: 20 * time.Second},
+		{name: "b3_https", transport: "https", wantCache: "", deadline: 20 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			echoAddr, _, stopEcho := startUDPEchoServer(t)
+			defer stopEcho()
+
+			_, useAddr := startUDPTunnelPair(t, tc.transport, tc.transport, echoAddr)
+
+			conn, err := net.DialTimeout("udp", useAddr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial udp %s: %v", useAddr, err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(tc.deadline))
+
+			payload1 := make([]byte, 1200)
+			for i := range payload1 {
+				payload1[i] = byte(i)
+			}
+			if _, err := conn.Write(payload1); err != nil {
+				t.Fatalf("write payload1: %v", err)
+			}
+			buf := make([]byte, 2048)
+			n, err := conn.Read(buf)
+			if err != nil {
+				t.Fatalf("read payload1: %v", err)
+			}
+			if !bytes.Equal(buf[:n], payload1) {
+				t.Fatalf("payload1 mismatch: got %d bytes, want %d bytes", n, len(payload1))
+			}
+
+			payload2 := []byte("second-udp-datagram-\x00\xff")
+			if _, err := conn.Write(payload2); err != nil {
+				t.Fatalf("write payload2: %v", err)
+			}
+			n, err = conn.Read(buf)
+			if err != nil {
+				t.Fatalf("read payload2: %v", err)
+			}
+			if !bytes.Equal(buf[:n], payload2) {
+				t.Fatalf("payload2 = %q, want %q", buf[:n], payload2)
+			}
+
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if got := GetCachedTransport(cfg, KindUDP); got != tc.wantCache {
+				t.Fatalf("cached udp transport = %q, want %q", got, tc.wantCache)
+			}
+		})
+	}
+}
+
+func TestE2EUDPCrossTier(t *testing.T) {
+	cases := []struct {
+		name            string
+		exposeTransport string
+		useTransport    string
+		deadline        time.Duration
+	}{
+		{name: "expose_udp_use_ws", exposeTransport: "udp", useTransport: "ws", deadline: 10 * time.Second},
+		{name: "expose_http_use_udp", exposeTransport: "http", useTransport: "udp", deadline: 20 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			echoAddr, _, stopEcho := startUDPEchoServer(t)
+			defer stopEcho()
+
+			_, useAddr := startUDPTunnelPair(t, tc.exposeTransport, tc.useTransport, echoAddr)
+
+			conn, err := net.DialTimeout("udp", useAddr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial udp %s: %v", useAddr, err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(tc.deadline))
+
+			for i := 0; i < 3; i++ {
+				msg := []byte(fmt.Sprintf("cross-tier-%s-%d-\x00\xff", tc.name, i))
+				if _, err := conn.Write(msg); err != nil {
+					t.Fatalf("round %d write: %v", i, err)
+				}
+				buf := make([]byte, 1024)
+				n, err := conn.Read(buf)
+				if err != nil {
+					t.Fatalf("round %d read: %v", i, err)
+				}
+				if !bytes.Equal(buf[:n], msg) {
+					t.Fatalf("round %d got %q, want %q", i, buf[:n], msg)
+				}
+			}
+		})
+	}
+}
+
+func TestE2EUDPDatagramBoundaryPreserved(t *testing.T) {
+	for _, tr := range []string{"udp", "ws", "http"} {
+		t.Run(tr, func(t *testing.T) {
+			echoAddr, _, stopEcho := startUDPEchoServer(t)
+			defer stopEcho()
+
+			_, useAddr := startUDPTunnelPair(t, tr, tr, echoAddr)
+
+			conn, err := net.DialTimeout("udp", useAddr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial udp %s: %v", useAddr, err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+			pkt1 := []byte("BOUNDARY-FIRST-PACKET")
+			pkt2 := []byte("BOUNDARY-SECOND-PACKET-LONGER-PAYLOAD")
+
+			// Send two datagrams immediately back-to-back with no delay.
+			if _, err := conn.Write(pkt1); err != nil {
+				t.Fatalf("write pkt1: %v", err)
+			}
+			if _, err := conn.Write(pkt2); err != nil {
+				t.Fatalf("write pkt2: %v", err)
+			}
+
+			// Large read buffer would absorb both packets if framing had coalesced them.
+			buf := make([]byte, 4096)
+			n1, err := conn.Read(buf)
+			if err != nil {
+				t.Fatalf("read first datagram: %v", err)
+			}
+			got1 := append([]byte(nil), buf[:n1]...)
+
+			n2, err := conn.Read(buf)
+			if err != nil {
+				t.Fatalf("read second datagram: %v", err)
+			}
+			got2 := append([]byte(nil), buf[:n2]...)
+
+			// Assert exact individual boundaries (not coalesced into a single read).
+			if bytes.Equal(got1, pkt1) && bytes.Equal(got2, pkt2) {
+				return
+			}
+			if bytes.Equal(got1, pkt2) && bytes.Equal(got2, pkt1) {
+				return
+			}
+			t.Fatalf("datagram boundary not preserved: got1=%q (%dB) got2=%q (%dB), want %q and %q",
+				got1, len(got1), got2, len(got2), pkt1, pkt2)
+		})
+	}
+}
+
+func TestE2EUDPTwoConcurrentClientsSameUsePort(t *testing.T) {
+	for _, tr := range []string{"udp", "ws"} {
+		t.Run(tr, func(t *testing.T) {
+			pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen tagged udp target: %v", err)
+			}
+			var srvWG sync.WaitGroup
+			srvWG.Add(1)
+			go func() {
+				defer srvWG.Done()
+				buf := make([]byte, 4096)
+				for {
+					n, peer, err := pc.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					reply := append([]byte(peer.String()+"|"), buf[:n]...)
+					_, _ = pc.WriteTo(reply, peer)
+				}
+			}()
+			t.Cleanup(func() {
+				_ = pc.Close()
+				srvWG.Wait()
+			})
+
+			_, useAddr := startUDPTunnelPair(t, tr, tr, pc.LocalAddr().String())
+
+			const rounds = 10
+			peers := make([]string, 2)
+			errs := make(chan error, 2)
+			var wg sync.WaitGroup
+
+			for clientIdx := 0; clientIdx < 2; clientIdx++ {
+				wg.Add(1)
+				go func(id int) {
+					defer wg.Done()
+					conn, err := net.DialTimeout("udp", useAddr, 3*time.Second)
+					if err != nil {
+						errs <- fmt.Errorf("client %d dial: %w", id, err)
+						return
+					}
+					defer conn.Close()
+					_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+
+					buf := make([]byte, 4096)
+					var seenPeer string
+					for r := 0; r < rounds; r++ {
+						payload := fmt.Sprintf("client-%d-round-%d", id, r)
+						if _, err := conn.Write([]byte(payload)); err != nil {
+							errs <- fmt.Errorf("client %d round %d write: %w", id, r, err)
+							return
+						}
+						n, err := conn.Read(buf)
+						if err != nil {
+							errs <- fmt.Errorf("client %d round %d read: %w", id, r, err)
+							return
+						}
+						parts := strings.SplitN(string(buf[:n]), "|", 2)
+						if len(parts) != 2 {
+							errs <- fmt.Errorf("client %d round %d invalid reply %q", id, r, string(buf[:n]))
+							return
+						}
+						if parts[1] != payload {
+							errs <- fmt.Errorf("client %d round %d payload mismatch: got %q want %q", id, r, parts[1], payload)
+							return
+						}
+						if seenPeer == "" {
+							seenPeer = parts[0]
+						} else if parts[0] != seenPeer {
+							errs <- fmt.Errorf("client %d round %d peer changed from %q to %q", id, r, seenPeer, parts[0])
+							return
+						}
+					}
+					peers[id] = seenPeer
+				}(clientIdx)
+			}
+
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Fatal(err)
+			}
+			if peers[0] == "" || peers[1] == "" || peers[0] == peers[1] {
+				t.Fatalf("expected two distinct backend UDP sessions on same use port, got peer0=%q peer1=%q", peers[0], peers[1])
+			}
+		})
+	}
+}
+
+func TestE2EUDPUseImmediateShutdownOnCancel(t *testing.T) {
+	for _, tr := range []string{"udp", "ws"} {
+		t.Run(tr, func(t *testing.T) {
+			setupTempHome(t)
+			forceNonTTYStdin(t)
+
+			const token = "e2e-udp-shutdown-token"
+			rs := startTestServer(t, token)
+			echoAddr, _, stopEcho := startUDPEchoServer(t)
+			defer stopEcho()
+
+			if _, err := ConfigureServer(rs.addr, token, true, true); err != nil {
+				t.Fatalf("ConfigureServer: %v", err)
+			}
+
+			expCtx, expCancel := context.WithCancel(context.Background())
+			expDone := make(chan error, 1)
+			go func() {
+				expDone <- RunExpose(expCtx, []string{"--udp", "--transport", tr, echoAddr})
+			}()
+			defer func() {
+				expCancel()
+				<-expDone
+			}()
+
+			waitForSingleServiceOnline(t, rs.addr, token, false, 8*time.Second)
+
+			usePort := reserveFreePort(t)
+			useAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+			useCtx, useCancel := context.WithCancel(context.Background())
+			useDone := make(chan error, 1)
+			go func() {
+				useDone <- RunUse(useCtx, []string{"--transport", tr, strconv.Itoa(usePort)})
+			}()
+
+			waitForUDPEchoReady(t, useAddr, 8*time.Second)
+
+			conn, err := net.DialTimeout("udp", useAddr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial udp %s: %v", useAddr, err)
+			}
+			_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+			if _, err := conn.Write([]byte("keep-session-parked")); err != nil {
+				_ = conn.Close()
+				t.Fatalf("write: %v", err)
+			}
+			buf := make([]byte, 256)
+			if _, err := conn.Read(buf); err != nil {
+				_ = conn.Close()
+				t.Fatalf("read echo: %v", err)
+			}
+			_ = conn.Close()
+
+			useCancel()
+			select {
+			case err := <-useDone:
+				if err != nil {
+					t.Fatalf("RunUse exit err = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("RunUse(%s) hung >2s waiting for active udpUseSession shutdown", tr)
+			}
+		})
+	}
+}
+
+func TestE2EExposeCachedUDPBlockedReResolvesToWS(t *testing.T) {
+	setupTempHome(t)
+	forceNonTTYStdin(t)
+
+	const token = "e2e-expose-udp-reresolve-token"
+	rs := startTestServer(t, token)
+	proxyAddr := startUDPBlockedProxy(t, rs.addr)
+	echoAddr, _, stopEcho := startUDPEchoServer(t)
+	defer stopEcho()
+
+	cfg, err := ConfigureServer(proxyAddr, token, true, true)
+	if err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+	if err := SetCachedTransport(cfg, KindUDP, "udp"); err != nil {
+		t.Fatalf("SetCachedTransport: %v", err)
+	}
+
+	expCtx, expCancel := context.WithCancel(context.Background())
+	expDone := make(chan error, 1)
+	go func() {
+		expDone <- RunExpose(expCtx, []string{"--udp", echoAddr})
+	}()
+	defer func() {
+		expCancel()
+		if err := <-expDone; err != nil {
+			t.Errorf("RunExpose exit err: %v", err)
+		}
+	}()
+
+	waitForSingleServiceOnline(t, rs.addr, token, false, 8*time.Second)
+
+	usePort := reserveFreePort(t)
+	useAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+	useCtx, useCancel := context.WithCancel(context.Background())
+	useDone := make(chan error, 1)
+	go func() {
+		useDone <- RunUse(useCtx, []string{"--transport", "wss", strconv.Itoa(usePort)})
+	}()
+	defer func() {
+		useCancel()
+		if err := <-useDone; err != nil {
+			t.Errorf("RunUse exit err: %v", err)
+		}
+	}()
+
+	// Wait until local UDP socket for use is bound, then send a datagram to trigger expose /data fallback.
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if active, _ := ListActiveUseSessions(); len(active) > 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	targetUDP, err := net.ResolveUDPAddr("udp", useAddr)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr %s: %v", useAddr, err)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket client: %v", err)
+	}
+	defer pc.Close()
+
+	var got []byte
+	want := []byte("cached-udp-fallback-ok")
+	buf := make([]byte, 512)
+	for time.Now().Before(deadline) {
+		if _, err := pc.WriteTo(want, targetUDP); err == nil {
+			_ = pc.SetReadDeadline(time.Now().Add(6 * time.Second))
+			if n, _, rerr := pc.ReadFrom(buf); rerr == nil && n > 0 {
+				got = append([]byte(nil), buf[:n]...)
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("echoed payload = %q, want %q", got, want)
+	}
+
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cached := GetCachedTransport(reloaded, KindUDP); cached != "ws(s):tls" {
+		t.Fatalf("cached udp transport after expose fallback = %q, want ws(s):tls", cached)
 	}
 }

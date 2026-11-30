@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,9 +20,60 @@ import (
 const (
 	useMaxOfflineRetries = 3
 	useOfflineRetryDelay = 1 * time.Second
+	udpUseMaxSessions    = 256
+	udpUseSendQueueDepth = 64
 )
 
 var ErrAmbiguousPort = errors.New("ambiguous port")
+
+type useTunnel struct {
+	cfg               *Config
+	transportOverride string
+	serviceName       string
+	serviceKind       ServiceKind
+
+	adapterMu sync.RWMutex
+	adapter   TransportAdapter
+
+	fatalMu  sync.Mutex
+	fatalErr error
+	cancel   context.CancelFunc
+}
+
+func (t *useTunnel) getAdapter() TransportAdapter {
+	t.adapterMu.RLock()
+	defer t.adapterMu.RUnlock()
+	return t.adapter
+}
+
+func (t *useTunnel) setAdapter(a TransportAdapter) {
+	t.adapterMu.Lock()
+	t.adapter = a
+	t.adapterMu.Unlock()
+}
+
+func (t *useTunnel) setFatal(err error) {
+	if err == nil {
+		return
+	}
+	t.fatalMu.Lock()
+	if t.fatalErr == nil {
+		t.fatalErr = err
+	}
+	t.fatalMu.Unlock()
+	if t.cancel != nil {
+		t.cancel()
+	}
+}
+
+func listenUseError(listenAddr string, listenPort int, err error) error {
+	_ = RemoveUseSession(os.Getpid())
+	altPort := listenPort + 1
+	if altPort > 65535 {
+		altPort = listenPort - 1
+	}
+	return fmt.Errorf("cannot listen on %s (%w); port may already be in use — retry with a different port: morphtun use %d", listenAddr, err, altPort)
+}
 
 func RunUse(ctx context.Context, args []string) error {
 	transportOverride, targetName, hasName, cliPort, hasPort, err := parseUseArgs(args)
@@ -40,17 +92,21 @@ func RunUse(ctx context.Context, args []string) error {
 		return fmt.Errorf("%w: run `morphtun config --server %s --token <TOKEN>`", ErrTokenMissing, cfg.Server)
 	}
 
-	adapter, err := ResolveTransport(ctx, cfg, KindTCP, transportOverride)
+	ctrlOverride := transportOverride
+	if strings.EqualFold(strings.TrimSpace(transportOverride), "udp") {
+		ctrlOverride = ""
+	}
+	ctrlAdapter, err := ResolveTransport(ctx, cfg, KindTCP, ctrlOverride)
 	if err != nil {
 		return err
 	}
 
-	services, err := adapter.FetchStatus(ctx, cfg.Server, cfg.Token)
-	if err != nil && IsTransportError(err) && transportOverride == "" && ctx.Err() == nil {
-		newAdapter, rerr := ReResolveTransport(ctx, cfg, KindTCP, adapter.ID(), transportOverride)
+	services, err := ctrlAdapter.FetchStatus(ctx, cfg.Server, cfg.Token)
+	if err != nil && IsTransportError(err) && ctrlOverride == "" && ctx.Err() == nil {
+		newAdapter, rerr := ReResolveTransport(ctx, cfg, KindTCP, ctrlAdapter.ID(), ctrlOverride)
 		if rerr == nil {
-			adapter = newAdapter
-			services, err = adapter.FetchStatus(ctx, cfg.Server, cfg.Token)
+			ctrlAdapter = newAdapter
+			services, err = ctrlAdapter.FetchStatus(ctx, cfg.Server, cfg.Token)
 		} else if errors.Is(rerr, ErrUnauthorized) {
 			return rerr
 		}
@@ -60,6 +116,12 @@ func RunUse(ctx context.Context, args []string) error {
 	}
 
 	chosen, err := selectUseService(ctx, cfg, services, targetName, hasName, cliPort, hasPort)
+	if err != nil {
+		return err
+	}
+
+	serviceKind := normalizeKind(chosen.Kind)
+	adapter, err := ResolveTransport(ctx, cfg, serviceKind, transportOverride)
 	if err != nil {
 		return err
 	}
@@ -75,6 +137,7 @@ func RunUse(ctx context.Context, args []string) error {
 	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(listenPort))
 	sess := UseSession{
 		Service: chosen.Name,
+		Kind:    serviceKind,
 		Listen:  listenAddr,
 		Server:  cfg.Server,
 		PID:     os.Getpid(),
@@ -83,88 +146,79 @@ func RunUse(ctx context.Context, args []string) error {
 		return err
 	}
 
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		_ = RemoveUseSession(os.Getpid())
-		altPort := listenPort + 1
-		if altPort > 65535 {
-			altPort = listenPort - 1
-		}
-		return fmt.Errorf("cannot listen on %s (%w); port may already be in use — retry with a different port: morphtun use %d", listenAddr, err, altPort)
-	}
-	defer func() {
-		_ = RemoveUseSession(os.Getpid())
-	}()
-
 	useCtx, useCancel := context.WithCancel(ctx)
 	defer useCancel()
 
-	go func() {
-		<-useCtx.Done()
-		_ = ln.Close()
-	}()
+	tun := &useTunnel{
+		cfg:               cfg,
+		transportOverride: transportOverride,
+		serviceName:       chosen.Name,
+		serviceKind:       serviceKind,
+		adapter:           adapter,
+		cancel:            useCancel,
+	}
 
-	fmt.Printf("Using service %q on %s (server: %s, transport: %s)\n", chosen.Name, listenAddr, cfg.Server, adapter.ID())
-	fmt.Println("Press Ctrl+C to stop.")
-
-	var (
-		adapterMu sync.RWMutex
-		connWg    sync.WaitGroup
-		fatalMu   sync.Mutex
-		fatalErr  error
-	)
-
-	setFatal := func(err error) {
-		if err == nil {
-			return
+	if serviceKind == KindUDP {
+		pc, err := net.ListenPacket("udp", listenAddr)
+		if err != nil {
+			return listenUseError(listenAddr, listenPort, err)
 		}
-		fatalMu.Lock()
-		if fatalErr == nil {
-			fatalErr = err
+		defer func() { _ = RemoveUseSession(os.Getpid()) }()
+
+		go func() {
+			<-useCtx.Done()
+			_ = pc.Close()
+		}()
+
+		fmt.Printf("Using UDP service %q on %s (server: %s, transport: %s)\n", chosen.Name, listenAddr, cfg.Server, adapter.ID())
+		fmt.Println("Press Ctrl+C to stop.")
+		tun.runUDPLoop(useCtx, pc)
+	} else {
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			return listenUseError(listenAddr, listenPort, err)
 		}
-		fatalMu.Unlock()
-		useCancel()
+		defer func() { _ = RemoveUseSession(os.Getpid()) }()
+
+		go func() {
+			<-useCtx.Done()
+			_ = ln.Close()
+		}()
+
+		fmt.Printf("Using service %q on %s (server: %s, transport: %s)\n", chosen.Name, listenAddr, cfg.Server, adapter.ID())
+		fmt.Println("Press Ctrl+C to stop.")
+		tun.runTCPLoop(useCtx, listenAddr, ln)
 	}
 
-	getAdapter := func() TransportAdapter {
-		adapterMu.RLock()
-		defer adapterMu.RUnlock()
-		return adapter
+	if ctx.Err() != nil {
+		return nil
 	}
 
-	setAdapter := func(a TransportAdapter) {
-		adapterMu.Lock()
-		adapter = a
-		adapterMu.Unlock()
-	}
+	tun.fatalMu.Lock()
+	retErr := tun.fatalErr
+	tun.fatalMu.Unlock()
+	return retErr
+}
 
+func (t *useTunnel) runTCPLoop(useCtx context.Context, listenAddr string, ln net.Listener) {
+	var connWg sync.WaitGroup
 	for {
 		tcpConn, err := ln.Accept()
 		if err != nil {
 			if useCtx.Err() != nil {
 				break
 			}
-			setFatal(fmt.Errorf("accept on %s: %w", listenAddr, err))
+			t.setFatal(fmt.Errorf("accept on %s: %w", listenAddr, err))
 			break
 		}
 
 		connWg.Add(1)
 		go func(c net.Conn) {
 			defer connWg.Done()
-			handleUseConn(useCtx, cfg, getAdapter, setAdapter, transportOverride, chosen.Name, c, setFatal)
+			t.handleTCPConn(useCtx, c)
 		}(tcpConn)
 	}
-
 	connWg.Wait()
-
-	if ctx.Err() != nil {
-		return nil
-	}
-
-	fatalMu.Lock()
-	retErr := fatalErr
-	fatalMu.Unlock()
-	return retErr
 }
 
 // --- Args & Service Selection ---
@@ -335,7 +389,7 @@ func selectUseService(ctx context.Context, cfg *Config, services []ServiceInfo, 
 func promptServiceMenu(ctx context.Context, services []ServiceInfo) (ServiceInfo, error) {
 	fmt.Fprintln(os.Stderr, "Online services:")
 	for i, svc := range services {
-		fmt.Fprintf(os.Stderr, "  %d) %s (source port %d)\n", i+1, svc.Name, svc.SourcePort)
+		fmt.Fprintf(os.Stderr, "  %d) %s (%s, source port %d)\n", i+1, svc.Name, normalizeKind(svc.Kind), svc.SourcePort)
 	}
 
 	prompt := fmt.Sprintf("Select service [1-%d]: ", len(services))
@@ -361,26 +415,19 @@ func promptServiceMenu(ctx context.Context, services []ServiceInfo) (ServiceInfo
 
 // --- Data Stream & Retry ---
 
-func handleUseConn(
-	ctx context.Context,
-	cfg *Config,
-	getAdapter func() TransportAdapter,
-	setAdapter func(TransportAdapter),
-	transportOverride string,
-	serviceName string,
-	tcpConn net.Conn,
-	setFatal func(error),
-) {
-	stream, fatal, err := dialUseStreamWithRetry(ctx, cfg, getAdapter, setAdapter, transportOverride, serviceName)
+func (t *useTunnel) handleTCPConn(ctx context.Context, tcpConn net.Conn) {
+	stream, fatal, err := dialUseWithRetry(ctx, t, func(a TransportAdapter) (io.ReadWriteCloser, error) {
+		return dialUseStream(ctx, a, t.cfg.Server, t.serviceName, t.cfg.Token)
+	})
 	if err != nil {
 		_ = tcpConn.Close()
 		if ctx.Err() != nil {
 			return
 		}
 		if fatal {
-			setFatal(err)
+			t.setFatal(err)
 		} else {
-			fmt.Fprintf(os.Stderr, "Connection to %q failed: %v\n", serviceName, err)
+			fmt.Fprintf(os.Stderr, "Connection to %q failed: %v\n", t.serviceName, err)
 		}
 		return
 	}
@@ -388,57 +435,50 @@ func handleUseConn(
 	Bridge(ctx, tcpConn, stream)
 }
 
-func dialUseStreamWithRetry(
-	ctx context.Context,
-	cfg *Config,
-	getAdapter func() TransportAdapter,
-	setAdapter func(TransportAdapter),
-	transportOverride string,
-	serviceName string,
-) (stream io.ReadWriteCloser, fatal bool, err error) {
+func dialUseWithRetry[T any](ctx context.Context, t *useTunnel, dial func(TransportAdapter) (T, error)) (res T, fatal bool, err error) {
 	offlineRetries := 0
 	transportResolved := false
 
 	for {
 		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+			return res, false, ctx.Err()
 		}
 
-		curAdapter := getAdapter()
-		stream, err = curAdapter.DialUseStream(ctx, cfg.Server, serviceName, cfg.Token)
+		curAdapter := t.getAdapter()
+		res, err = dial(curAdapter)
 		if err == nil {
-			return stream, false, nil
+			return res, false, nil
 		}
 		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+			return res, false, ctx.Err()
 		}
 		if errors.Is(err, ErrUnauthorized) {
-			return nil, true, err
+			return res, true, err
 		}
 		if errors.Is(err, ErrServiceOffline) {
 			if offlineRetries >= useMaxOfflineRetries {
-				return nil, true, fmt.Errorf("%w: service %q is no longer available after %d retries", ErrServiceOffline, serviceName, useMaxOfflineRetries)
+				return res, true, fmt.Errorf("%w: service %q is no longer available after %d retries", ErrServiceOffline, t.serviceName, useMaxOfflineRetries)
 			}
 			offlineRetries++
-			fmt.Fprintf(os.Stderr, "Service %q offline, retrying (%d/%d)...\n", serviceName, offlineRetries, useMaxOfflineRetries)
+			fmt.Fprintf(os.Stderr, "Service %q offline, retrying (%d/%d)...\n", t.serviceName, offlineRetries, useMaxOfflineRetries)
 			if sleepErr := sleepContext(ctx, useOfflineRetryDelay); sleepErr != nil {
-				return nil, false, sleepErr
+				return res, false, sleepErr
 			}
 			continue
 		}
-		if IsTransportError(err) && transportOverride == "" && !transportResolved {
+		if IsTransportError(err) && t.transportOverride == "" && !transportResolved {
 			transportResolved = true
-			newAdapter, rerr := ReResolveTransport(ctx, cfg, KindTCP, curAdapter.ID(), transportOverride)
+			newAdapter, rerr := ReResolveTransport(ctx, t.cfg, t.serviceKind, curAdapter.ID(), t.transportOverride)
 			if rerr == nil {
-				setAdapter(newAdapter)
+				t.setAdapter(newAdapter)
 				continue
 			}
 			if errors.Is(rerr, ErrUnauthorized) {
-				return nil, true, rerr
+				return res, true, rerr
 			}
-			return nil, false, rerr
+			return res, false, rerr
 		}
-		return nil, false, err
+		return res, false, err
 	}
 }
 
@@ -451,4 +491,228 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// --- UDP Use Loop ---
+
+type udpUseSession struct {
+	key        string
+	clientAddr net.Addr
+	sendCh     chan []byte
+	done       chan struct{}
+	closeOnce  sync.Once
+	lastActive atomic.Int64
+}
+
+func (s *udpUseSession) touch() {
+	s.lastActive.Store(time.Now().UnixNano())
+}
+
+func (s *udpUseSession) close() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+	})
+}
+
+func (t *useTunnel) runUDPLoop(useCtx context.Context, pc net.PacketConn) {
+	var (
+		mu       sync.Mutex
+		sessions = make(map[string]*udpUseSession)
+		sessWg   sync.WaitGroup
+	)
+
+	removeSession := func(s *udpUseSession) {
+		mu.Lock()
+		if sessions[s.key] == s {
+			delete(sessions, s.key)
+		}
+		mu.Unlock()
+	}
+
+	closeAllSessions := func() {
+		mu.Lock()
+		list := make([]*udpUseSession, 0, len(sessions))
+		for k, s := range sessions {
+			list = append(list, s)
+			delete(sessions, k)
+		}
+		mu.Unlock()
+		for _, s := range list {
+			s.close()
+		}
+	}
+
+	buf := make([]byte, maxUDPPacketBytes+1)
+	for {
+		n, clientAddr, err := pc.ReadFrom(buf)
+		if err != nil {
+			if useCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				break
+			}
+			t.setFatal(fmt.Errorf("read udp on %s: %w", pc.LocalAddr(), err))
+			break
+		}
+		if n > maxUDPPacketBytes {
+			continue
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+
+		key := clientAddr.String()
+		mu.Lock()
+		s, exists := sessions[key]
+		if exists {
+			s.touch()
+			select {
+			case s.sendCh <- pkt:
+			default:
+			}
+			mu.Unlock()
+			continue
+		}
+		if len(sessions) >= udpUseMaxSessions {
+			mu.Unlock()
+			continue
+		}
+		s = &udpUseSession{
+			key:        key,
+			clientAddr: clientAddr,
+			sendCh:     make(chan []byte, udpUseSendQueueDepth),
+			done:       make(chan struct{}),
+		}
+		s.touch()
+		s.sendCh <- pkt
+		sessions[key] = s
+		sessWg.Add(1)
+		mu.Unlock()
+
+		go func(sess *udpUseSession) {
+			defer sessWg.Done()
+			t.runUDPSession(useCtx, pc, sess, removeSession)
+		}(s)
+	}
+
+	closeAllSessions()
+	sessWg.Wait()
+}
+
+func (t *useTunnel) runUDPSession(
+	ctx context.Context,
+	pc net.PacketConn,
+	s *udpUseSession,
+	removeSession func(*udpUseSession),
+) {
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	stopWatch := make(chan struct{})
+	var watchWg sync.WaitGroup
+	watchWg.Add(1)
+	go func() {
+		defer watchWg.Done()
+		select {
+		case <-s.done:
+			sessCancel()
+		case <-stopWatch:
+		}
+	}()
+
+	pktStream, fatal, err := dialUseWithRetry(sessCtx, t, func(a TransportAdapter) (PacketStream, error) {
+		return dialUsePackets(sessCtx, a, t.cfg.Server, t.serviceName, t.cfg.Token)
+	})
+	if err != nil {
+		removeSession(s)
+		s.close()
+		close(stopWatch)
+		watchWg.Wait()
+		sessCancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if fatal {
+			t.setFatal(err)
+		} else {
+			fmt.Fprintf(os.Stderr, "UDP connection to %q failed: %v\n", t.serviceName, err)
+		}
+		return
+	}
+
+	var closeOnce sync.Once
+	shutdown := func() {
+		closeOnce.Do(func() {
+			removeSession(s)
+			s.close()
+			sessCancel()
+			_ = pktStream.Close()
+		})
+	}
+	defer func() {
+		shutdown()
+		close(stopWatch)
+		watchWg.Wait()
+	}()
+
+	var ioWg sync.WaitGroup
+	ioWg.Add(3)
+
+	go func() {
+		defer ioWg.Done()
+		for {
+			pkt, err := pktStream.ReadPacket()
+			if err != nil {
+				shutdown()
+				return
+			}
+			s.touch()
+			if _, err := pc.WriteTo(pkt, s.clientAddr); err != nil {
+				shutdown()
+				return
+			}
+			s.touch()
+		}
+	}()
+
+	go func() {
+		defer ioWg.Done()
+		for {
+			select {
+			case <-s.done:
+				shutdown()
+				return
+			case <-sessCtx.Done():
+				shutdown()
+				return
+			case pkt := <-s.sendCh:
+				s.touch()
+				if err := pktStream.WritePacket(pkt); err != nil {
+					shutdown()
+					return
+				}
+				s.touch()
+			}
+		}
+	}()
+
+	go func() {
+		defer ioWg.Done()
+		for {
+			remaining := udpSessionIdleTimeout - time.Since(time.Unix(0, s.lastActive.Load()))
+			if remaining <= 0 {
+				shutdown()
+				return
+			}
+			timer := time.NewTimer(remaining)
+			select {
+			case <-timer.C:
+			case <-s.done:
+				timer.Stop()
+				shutdown()
+				return
+			case <-sessCtx.Done():
+				timer.Stop()
+				shutdown()
+				return
+			}
+		}
+	}()
+
+	ioWg.Wait()
 }

@@ -379,3 +379,105 @@ func TestCLIStatusWithTokenShowsServerExposeAndUse(t *testing.T) {
 		t.Fatalf("status output missing local USE session:\n%s", out)
 	}
 }
+
+func TestCLIExposeUDPAutoUseStatusAndRejectTCPOverride(t *testing.T) {
+	setupTempHome(t)
+	forceNonTTYStdin(t)
+
+	const token = "cli-udp-token"
+	rs := startTestServer(t, token)
+	udpEchoAddr, udpEchoPort, stopUDPEcho := startUDPEchoServer(t)
+	defer stopUDPEcho()
+
+	if err := runCLI(context.Background(), []string{"config", "--server", rs.addr, "--token", token}); err != nil {
+		t.Fatalf("runCLI config: %v", err)
+	}
+
+	// Forcing --transport tcp with expose --udp must fail.
+	err := runCLI(context.Background(), []string{"expose", "--udp", "--transport", "tcp", "bad-udp", udpEchoAddr})
+	if err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("expose --udp --transport tcp err = %v, want transport incompatibility error", err)
+	}
+
+	expCtx, expCancel := context.WithCancel(context.Background())
+	expDone := make(chan error, 1)
+	var expOut string
+	expOut = captureStdout(t, func() {
+		go func() {
+			expDone <- runCLI(expCtx, []string{"expose", "--udp", "game", udpEchoAddr})
+		}()
+		waitForServiceOnline(t, rs.addr, token, "game", true, 8*time.Second)
+		time.Sleep(50 * time.Millisecond)
+	})
+	defer func() {
+		expCancel()
+		if err := <-expDone; err != nil {
+			t.Errorf("expose --udp exit err: %v", err)
+		}
+	}()
+
+	if !strings.Contains(expOut, `Exposed UDP "game"`) {
+		t.Fatalf("expose --udp stdout missing UDP label:\n%s", expOut)
+	}
+
+	svcs, err := (wsAdapter{useTLS: true}).FetchStatus(context.Background(), rs.addr, token)
+	if err != nil || len(svcs) != 1 || svcs[0].Name != "game" || svcs[0].Kind != KindUDP || svcs[0].SourcePort != udpEchoPort {
+		t.Fatalf("unexpected /status services after expose --udp: %+v (err=%v)", svcs, err)
+	}
+
+	// Forcing --transport tcp on use for a udp service must fail.
+	err = runCLI(context.Background(), []string{"use", "--transport", "tcp", "game", strconv.Itoa(reserveFreePort(t))})
+	if err == nil || !strings.Contains(err.Error(), "does not support") {
+		t.Fatalf("use --transport tcp on udp service err = %v, want transport incompatibility error", err)
+	}
+
+	// `use` without any UDP flag must auto-detect KindUDP and forward UDP datagrams.
+	usePort := reserveFreePort(t)
+	useAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+	useCtx, useCancel := context.WithCancel(context.Background())
+	useDone := make(chan error, 1)
+	go func() {
+		useDone <- runCLI(useCtx, []string{"use", strconv.Itoa(usePort)})
+	}()
+	defer func() {
+		useCancel()
+		if err := <-useDone; err != nil {
+			t.Errorf("use udp exit err: %v", err)
+		}
+	}()
+
+	waitForUDPEchoReady(t, useAddr, 8*time.Second)
+
+	conn, err := net.DialTimeout("udp", useAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial udp useAddr: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := conn.Write([]byte("cli-udp-ping")); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write udp: %v", err)
+	}
+	replyBuf := make([]byte, 128)
+	n, err := conn.Read(replyBuf)
+	_ = conn.Close()
+	if err != nil || string(replyBuf[:n]) != "cli-udp-ping" {
+		t.Fatalf("udp echo = (%q, %v), want cli-udp-ping", string(replyBuf[:n]), err)
+	}
+
+	var statusErr error
+	statusOut := captureStdout(t, func() {
+		statusErr = runCLI(context.Background(), []string{"status"})
+	})
+	if statusErr != nil {
+		t.Fatalf("status err: %v", statusErr)
+	}
+	if !strings.Contains(statusOut, "udp=udp") {
+		t.Fatalf("status output missing udp transport cache:\n%s", statusOut)
+	}
+	if !strings.Contains(statusOut, fmt.Sprintf("- game (source_port: %d,", udpEchoPort)) || !strings.Contains(statusOut, "[udp]") {
+		t.Fatalf("status output missing [udp] exposed service:\n%s", statusOut)
+	}
+	if !strings.Contains(statusOut, fmt.Sprintf("- game -> %s (server: %s, pid: %d) [udp]", useAddr, rs.addr, os.Getpid())) {
+		t.Fatalf("status output missing [udp] local USE session:\n%s", statusOut)
+	}
+}

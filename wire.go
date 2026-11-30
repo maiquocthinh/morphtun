@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,10 +28,12 @@ const (
 	OpPing    = "ping"
 	OpPong    = "pong"
 
-	PingInterval      = 30 * time.Second
-	PongTimeout       = 90 * time.Second
-	WriteTimeout      = 10 * time.Second
-	BridgeWaitTimeout = 10 * time.Second
+	PingInterval          = 30 * time.Second
+	PongTimeout           = 90 * time.Second
+	WriteTimeout          = 10 * time.Second
+	BridgeWaitTimeout     = 10 * time.Second
+	maxUDPPacketBytes     = 65535
+	udpSessionIdleTimeout = 60 * time.Second
 )
 
 var (
@@ -39,6 +43,13 @@ var (
 	ErrServiceExists  = errors.New("service already exists")
 )
 
+func normalizeKind(k ServiceKind) ServiceKind {
+	if k == "" {
+		return KindTCP
+	}
+	return k
+}
+
 type CtrlMsg struct {
 	Op      string `json:"op"`
 	ConnID  string `json:"conn_id,omitempty"`
@@ -47,9 +58,10 @@ type CtrlMsg struct {
 }
 
 type ServiceInfo struct {
-	Name        string    `json:"name"`
-	SourcePort  int       `json:"source_port"`
-	ConnectedAt time.Time `json:"connected_at"`
+	Name        string      `json:"name"`
+	Kind        ServiceKind `json:"kind,omitempty"`
+	SourcePort  int         `json:"source_port"`
+	ConnectedAt time.Time   `json:"connected_at"`
 }
 
 type StatusResponse struct {
@@ -61,6 +73,12 @@ type CtrlConn interface {
 	ReadCtrl() (CtrlMsg, error)
 	Close() error
 	Done() <-chan struct{}
+}
+
+type PacketStream interface {
+	ReadPacket() ([]byte, error)
+	WritePacket([]byte) error
+	Close() error
 }
 
 // --- Safe WebSocket Stream ---
@@ -103,6 +121,7 @@ type SafeWS struct {
 var (
 	_ CtrlConn           = (*SafeWS)(nil)
 	_ io.ReadWriteCloser = (*SafeWS)(nil)
+	_ PacketStream       = (*SafeWS)(nil)
 )
 
 func NewSafeWS(conn *websocket.Conn) *SafeWS {
@@ -196,6 +215,22 @@ func (s *SafeWS) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func decodeWSTextStreamError(r io.Reader) error {
+	limited := io.LimitReader(r, 4096)
+	raw, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		return readErr
+	}
+	var msg CtrlMsg
+	if jsonErr := json.Unmarshal(raw, &msg); jsonErr == nil && msg.Op == OpError {
+		if msg.Error != "" {
+			return fmt.Errorf("remote error: %s", msg.Error)
+		}
+		return errors.New("remote error")
+	}
+	return fmt.Errorf("unexpected text frame in binary stream: %s", strings.TrimSpace(string(raw)))
+}
+
 func (s *SafeWS) Read(p []byte) (int, error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
@@ -207,19 +242,7 @@ func (s *SafeWS) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			if msgType == websocket.TextMessage {
-				limited := io.LimitReader(r, 4096)
-				raw, readErr := io.ReadAll(limited)
-				if readErr != nil {
-					return 0, readErr
-				}
-				var msg CtrlMsg
-				if jsonErr := json.Unmarshal(raw, &msg); jsonErr == nil && msg.Op == OpError {
-					if msg.Error != "" {
-						return 0, fmt.Errorf("remote error: %s", msg.Error)
-					}
-					return 0, errors.New("remote error")
-				}
-				return 0, fmt.Errorf("unexpected text frame in binary stream: %s", strings.TrimSpace(string(raw)))
+				return 0, decodeWSTextStreamError(r)
 			}
 			if msgType != websocket.BinaryMessage {
 				return 0, fmt.Errorf("unexpected websocket message type %d in binary stream", msgType)
@@ -237,6 +260,41 @@ func (s *SafeWS) Read(p []byte) (int, error) {
 		}
 		return n, err
 	}
+}
+
+func (s *SafeWS) WritePacket(pkt []byte) error {
+	if len(pkt) > maxUDPPacketBytes {
+		return fmt.Errorf("packet size %d exceeds max %d", len(pkt), maxUDPPacketBytes)
+	}
+	return s.sendFrame(websocket.BinaryMessage, pkt)
+}
+
+func (s *SafeWS) ReadPacket() ([]byte, error) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	if s.reader != nil {
+		return nil, errors.New("cannot read packet while stream reader is active")
+	}
+
+	msgType, r, err := s.conn.NextReader()
+	if err != nil {
+		return nil, err
+	}
+	if msgType == websocket.TextMessage {
+		return nil, decodeWSTextStreamError(r)
+	}
+	if msgType != websocket.BinaryMessage {
+		return nil, fmt.Errorf("unexpected websocket message type %d in binary stream", msgType)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxUDPPacketBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxUDPPacketBytes {
+		return nil, fmt.Errorf("packet size %d exceeds max %d", len(data), maxUDPPacketBytes)
+	}
+	return data, nil
 }
 
 func (s *SafeWS) Close() error {
@@ -288,6 +346,156 @@ func Bridge(ctx context.Context, a, b io.ReadWriteCloser) {
 	wg.Wait()
 	close(done)
 	closeBoth()
+}
+
+// --- Packet Bridge & Framed Stream ---
+
+func BridgePackets(ctx context.Context, a, b PacketStream, idle time.Duration) {
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = a.Close()
+			_ = b.Close()
+		})
+	}
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeBoth()
+		case <-done:
+		}
+	}()
+
+	var activity chan struct{}
+	if idle > 0 {
+		activity = make(chan struct{}, 1)
+		go func() {
+			timer := time.NewTimer(idle)
+			defer timer.Stop()
+			for {
+				select {
+				case <-activity:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(idle)
+				case <-timer.C:
+					closeBoth()
+					return
+				case <-done:
+					return
+				}
+			}
+		}()
+	}
+
+	touch := func() {
+		if activity == nil {
+			return
+		}
+		select {
+		case activity <- struct{}{}:
+		default:
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copySide := func(dst, src PacketStream) {
+		defer wg.Done()
+		for {
+			pkt, err := src.ReadPacket()
+			if err != nil {
+				closeBoth()
+				return
+			}
+			touch()
+			if err := dst.WritePacket(pkt); err != nil {
+				closeBoth()
+				return
+			}
+			touch()
+		}
+	}
+	go copySide(a, b)
+	go copySide(b, a)
+
+	wg.Wait()
+	close(done)
+	closeBoth()
+}
+
+type framedPacketStream struct {
+	rwc       io.ReadWriteCloser
+	readMu    sync.Mutex
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var _ PacketStream = (*framedPacketStream)(nil)
+
+func newFramedPacketStream(rwc io.ReadWriteCloser) *framedPacketStream {
+	return &framedPacketStream{rwc: rwc}
+}
+
+func (f *framedPacketStream) ReadPacket() ([]byte, error) {
+	f.readMu.Lock()
+	defer f.readMu.Unlock()
+
+	var hdr [2]byte
+	if _, err := io.ReadFull(f.rwc, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n > maxUDPPacketBytes {
+		return nil, fmt.Errorf("packet size %d exceeds max %d", n, maxUDPPacketBytes)
+	}
+	buf := make([]byte, n)
+	if n > 0 {
+		if _, err := io.ReadFull(f.rwc, buf); err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
+func (f *framedPacketStream) WritePacket(pkt []byte) error {
+	if len(pkt) > maxUDPPacketBytes {
+		return fmt.Errorf("packet size %d exceeds max %d", len(pkt), maxUDPPacketBytes)
+	}
+	frame := make([]byte, 2+len(pkt))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(pkt)))
+	copy(frame[2:], pkt)
+
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	written := 0
+	for written < len(frame) {
+		n, err := f.rwc.Write(frame[written:])
+		written += n
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func (f *framedPacketStream) Close() error {
+	f.closeOnce.Do(func() {
+		if f.rwc != nil {
+			f.closeErr = f.rwc.Close()
+		}
+	})
+	return f.closeErr
 }
 
 // --- Raw TCP CtrlConn (b1) ---
@@ -442,11 +650,12 @@ const (
 )
 
 type rawRequest struct {
-	Op      string `json:"op"`
-	Token   string `json:"token"`
-	Service string `json:"service,omitempty"`
-	Port    string `json:"port,omitempty"`
-	ConnID  string `json:"conn_id,omitempty"`
+	Op      string      `json:"op"`
+	Token   string      `json:"token"`
+	Kind    ServiceKind `json:"kind,omitempty"`
+	Service string      `json:"service,omitempty"`
+	Port    string      `json:"port,omitempty"`
+	ConnID  string      `json:"conn_id,omitempty"`
 }
 
 type rawStatusReply struct {
@@ -458,6 +667,122 @@ type rawReply struct {
 	Op       string        `json:"op"`
 	Error    string        `json:"error,omitempty"`
 	Services []ServiceInfo `json:"services,omitempty"`
+}
+
+// --- Raw UDP Wire Types (b1) ---
+
+const (
+	udpMagic = "\x89MU1"
+
+	udpPktProbe     byte = 0x01
+	udpPktOpenUse   byte = 0x02
+	udpPktOpenData  byte = 0x03
+	udpPktData      byte = 0x04
+	udpPktKeepalive byte = 0x05
+	udpPktClose     byte = 0x06
+	udpPktError     byte = 0x07
+
+	udpSessionIDSize   = 16
+	udpHeaderSize      = len(udpMagic) + 1
+	udpDataHeaderSize  = udpHeaderSize + udpSessionIDSize
+	udpMaxControlBytes = 4096
+)
+
+type udpOpenReq struct {
+	Token   string `json:"token"`
+	ReqID   string `json:"req_id,omitempty"`
+	Service string `json:"service,omitempty"`
+	ConnID  string `json:"conn_id,omitempty"`
+}
+
+type udpOpenReply struct {
+	Op        string `json:"op"`
+	ReqID     string `json:"req_id,omitempty"`
+	SessionID string `json:"session_id,omitempty"`
+	Service   string `json:"service,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+func encodeUDPControlPacket(pktType byte, payload any) ([]byte, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > udpMaxControlBytes {
+		return nil, fmt.Errorf("udp control payload size %d exceeds max %d", len(raw), udpMaxControlBytes)
+	}
+	buf := make([]byte, udpHeaderSize+len(raw))
+	copy(buf[:len(udpMagic)], udpMagic)
+	buf[len(udpMagic)] = pktType
+	copy(buf[udpHeaderSize:], raw)
+	return buf, nil
+}
+
+func encodeUDPSessionPacket(pktType byte, sid [udpSessionIDSize]byte, payload []byte) ([]byte, error) {
+	if len(payload) > maxUDPPacketBytes {
+		return nil, fmt.Errorf("packet size %d exceeds max %d", len(payload), maxUDPPacketBytes)
+	}
+	buf := make([]byte, udpDataHeaderSize+len(payload))
+	copy(buf[:len(udpMagic)], udpMagic)
+	buf[len(udpMagic)] = pktType
+	copy(buf[udpHeaderSize:udpDataHeaderSize], sid[:])
+	copy(buf[udpDataHeaderSize:], payload)
+	return buf, nil
+}
+
+func decodeUDPPacket(pkt []byte) (byte, []byte, bool) {
+	if len(pkt) < udpHeaderSize || string(pkt[:len(udpMagic)]) != udpMagic {
+		return 0, nil, false
+	}
+	return pkt[len(udpMagic)], pkt[udpHeaderSize:], true
+}
+
+func decodeUDPControlReq(body []byte) (udpOpenReq, error) {
+	if len(body) > udpMaxControlBytes {
+		return udpOpenReq{}, fmt.Errorf("udp control request too large (%d bytes)", len(body))
+	}
+	var req udpOpenReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		return udpOpenReq{}, fmt.Errorf("decode udp control request: %w", err)
+	}
+	return req, nil
+}
+
+func decodeUDPControlReply(body []byte) (udpOpenReply, error) {
+	if len(body) > udpMaxControlBytes {
+		return udpOpenReply{}, fmt.Errorf("udp control reply too large (%d bytes)", len(body))
+	}
+	var reply udpOpenReply
+	if err := json.Unmarshal(body, &reply); err != nil {
+		return udpOpenReply{}, fmt.Errorf("decode udp control reply: %w", err)
+	}
+	return reply, nil
+}
+
+func decodeUDPSessionPacket(body []byte) ([udpSessionIDSize]byte, []byte, bool) {
+	var sid [udpSessionIDSize]byte
+	if len(body) < udpSessionIDSize {
+		return sid, nil, false
+	}
+	copy(sid[:], body[:udpSessionIDSize])
+	return sid, body[udpSessionIDSize:], true
+}
+
+func parseUDPSessionID(s string) ([udpSessionIDSize]byte, error) {
+	var sid [udpSessionIDSize]byte
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return sid, fmt.Errorf("invalid udp session id: %w", err)
+	}
+	if len(raw) != udpSessionIDSize {
+		return sid, fmt.Errorf("invalid udp session id length %d", len(raw))
+	}
+	copy(sid[:], raw)
+	return sid, nil
+}
+
+func formatUDPSessionID(sid [udpSessionIDSize]byte) string {
+	return hex.EncodeToString(sid[:])
 }
 
 // --- HTTP(S) Long-Poll Wire & Stream (b3) ---
