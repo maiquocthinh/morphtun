@@ -13,7 +13,7 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	const token = "detect-token-1"
 	rs := startTestServer(t, token)
 
-	// Verify matrix filtering: b1 tcp/udp and b3 http(s) are not implemented yet.
+	// Verify matrix filtering: rawUDP is not implemented; rawTCP and httpLP are.
 	tcpAdapters := adaptersForKind(KindTCP)
 	if len(tcpAdapters) != 5 {
 		t.Fatalf("expected 5 adapters for KindTCP (excluding rawUDP), got %d", len(tcpAdapters))
@@ -23,6 +23,13 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 			t.Fatal("KindTCP must not include rawUDPAdapter")
 		}
 	}
+	// b1(tcp), b2(wss,ws), b3(https,http) all Implemented() == true for KindTCP.
+	for _, a := range tcpAdapters {
+		if !a.Implemented() {
+			t.Fatalf("adapter %s (%s) should be Implemented() for KindTCP", a.ID(), a.Tier())
+		}
+	}
+
 	udpAdapters := adaptersForKind(KindUDP)
 	if len(udpAdapters) != 5 {
 		t.Fatalf("expected 5 adapters for KindUDP (excluding rawTCP), got %d", len(udpAdapters))
@@ -41,13 +48,12 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Must skip unimplemented b1 (tcp) and choose b2 ws(s):tls first.
 	adapter, err := ResolveTransport(ctx, cfg, KindTCP, "")
 	if err != nil {
 		t.Fatalf("ResolveTransport KindTCP: %v", err)
 	}
-	if adapter.ID() != "ws(s):tls" || adapter.Tier() != "b2" {
-		t.Fatalf("got adapter %s (%s), want ws(s):tls (b2)", adapter.ID(), adapter.Tier())
+	if adapter.ID() != "tcp" || adapter.Tier() != "b1" {
+		t.Fatalf("got adapter %s (%s), want tcp (b1)", adapter.ID(), adapter.Tier())
 	}
 
 	// Verify cache was persisted on disk.
@@ -55,11 +61,11 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if got := GetCachedTransport(reloaded, KindTCP); got != "ws(s):tls" {
-		t.Fatalf("persisted tcp cache = %q, want ws(s):tls", got)
+	if got := GetCachedTransport(reloaded, KindTCP); got != "tcp" {
+		t.Fatalf("persisted tcp cache = %q, want tcp", got)
 	}
 
-	// KindUDP also skips b1 (udp) and picks ws(s):tls without overwriting tcp cache.
+	// KindUDP skips b1 (udp unimplemented) and picks ws(s):tls.
 	udpAdapter, err := ResolveTransport(ctx, reloaded, KindUDP, "")
 	if err != nil {
 		t.Fatalf("ResolveTransport KindUDP: %v", err)
@@ -71,7 +77,7 @@ func TestDetectSkipsUnimplementedAndPrefersWSS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig 2: %v", err)
 	}
-	if GetCachedTransport(reloaded, KindTCP) != "ws(s):tls" || GetCachedTransport(reloaded, KindUDP) != "ws(s):tls" {
+	if GetCachedTransport(reloaded, KindTCP) != "tcp" || GetCachedTransport(reloaded, KindUDP) != "ws(s):tls" {
 		t.Fatalf("unexpected transport cache map: %+v", reloaded.Transport)
 	}
 }
@@ -81,8 +87,9 @@ func TestDetectFallsBackToWSWhenTLSBlocked(t *testing.T) {
 	const token = "fallback-token"
 	rs := startTestServer(t, token)
 	proxyAddr := startTLSBlockingProxy(t, rs.addr)
+	rawBlockedAddr := startMagicBlockingProxy(t, proxyAddr)
 
-	cfg, err := ConfigureServer(proxyAddr, token, true, true)
+	cfg, err := ConfigureServer(rawBlockedAddr, token, true, true)
 	if err != nil {
 		t.Fatalf("ConfigureServer: %v", err)
 	}
@@ -104,6 +111,61 @@ func TestDetectFallsBackToWSWhenTLSBlocked(t *testing.T) {
 	}
 	if got := GetCachedTransport(reloaded, KindTCP); got != "ws(s):plain" {
 		t.Fatalf("cached tcp transport = %q, want ws(s):plain", got)
+	}
+}
+
+func TestDetectFallsBackToLongPollWhenUpgradeStripped(t *testing.T) {
+	setupTempHome(t)
+	const token = "longpoll-fallback-token"
+	rs := startTestServer(t, token)
+	rawBlockedAddr := startMagicBlockingProxy(t, rs.addr)
+	upgradeStrippedAddr := startUpgradeStrippingProxy(t, rawBlockedAddr)
+
+	cfg, err := ConfigureServer(upgradeStrippedAddr, token, true, true)
+	if err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	adapter, err := ResolveTransport(ctx, cfg, KindTCP, "")
+	if err != nil {
+		t.Fatalf("ResolveTransport with Upgrade stripped: %v", err)
+	}
+	if adapter.Tier() != "b3" {
+		t.Fatalf("expected fallback to b3 long-poll, got %s (%s)", adapter.ID(), adapter.Tier())
+	}
+
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got := GetCachedTransport(reloaded, KindTCP); got != adapter.ID() {
+		t.Fatalf("cached tcp transport = %q, want %q", got, adapter.ID())
+	}
+}
+
+func TestDetectFallsBackToWSWhenRawTCPBlocked(t *testing.T) {
+	setupTempHome(t)
+	const token = "raw-blocked-token"
+	rs := startTestServer(t, token)
+	rawBlockedAddr := startMagicBlockingProxy(t, rs.addr)
+
+	cfg, err := ConfigureServer(rawBlockedAddr, token, true, true)
+	if err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter, err := ResolveTransport(ctx, cfg, KindTCP, "")
+	if err != nil {
+		t.Fatalf("ResolveTransport with raw TCP blocked: %v", err)
+	}
+	if adapter.ID() != "ws(s):tls" {
+		t.Fatalf("expected fallback to ws(s):tls, got %s", adapter.ID())
 	}
 }
 
@@ -137,12 +199,8 @@ func TestDetectUsesCacheAndReResolvesWhenCachedDies(t *testing.T) {
 	setupTempHome(t)
 	const token = "reresolve-token"
 	rs := startTestServer(t, token)
-	proxyAddr := startTLSBlockingProxy(t, rs.addr)
+	proxyAddr := startMagicBlockingProxy(t, startTLSBlockingProxy(t, rs.addr))
 
-	// Pretend we previously cached ws(s):tls for a server address that now blocks TLS.
-	// Using proxyAddr proves two things:
-	// 1) ResolveTransport trusts the cache without probing (returns ws(s):tls even though proxyAddr blocks TLS).
-	// 2) ReResolveTransport clears ws(s):tls, re-probes b1->b3, fails ws(s):tls, falls back to ws(s):plain, and updates config.json.
 	cfg, err := ConfigureServer(proxyAddr, token, true, true)
 	if err != nil {
 		t.Fatalf("ConfigureServer: %v", err)
@@ -233,10 +291,14 @@ func TestDetectTransportOverride(t *testing.T) {
 		t.Fatalf("got %s, want ws(s):plain", a.ID())
 	}
 
-	// Unimplemented tiers return ErrNotImplemented.
+	// Every implemented override must probe cleanly against the test server.
 	for _, ov := range []string{"tcp", "http", "https", "http(s)"} {
-		if _, err := ResolveTransport(ctx, cfg, KindTCP, ov); !errors.Is(err, ErrNotImplemented) {
-			t.Fatalf("override %q err = %v, want ErrNotImplemented", ov, err)
+		a, err := ResolveTransport(ctx, cfg, KindTCP, ov)
+		if err != nil {
+			t.Fatalf("override %q err = %v; adapter should detect against test server", ov, err)
+		}
+		if a == nil {
+			t.Fatalf("override %q returned nil adapter without error", ov)
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -301,13 +302,11 @@ func startTCPEchoServer(t *testing.T) (addr string, port int, closeFn func()) {
 	return tcpAddr.String(), tcpAddr.Port, stop
 }
 
-// startTLSBlockingProxy listens on a local TCP port and forwards connections to targetAddr,
-// EXCEPT if the first byte is 0x16 (TLS ClientHello), it immediately closes the connection.
-func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
+func startFirstByteBlockingProxy(t *testing.T, targetAddr string, blocked byte) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen tls-blocking proxy: %v", err)
+		t.Fatalf("listen blocking proxy: %v", err)
 	}
 	var (
 		wg     sync.WaitGroup
@@ -353,8 +352,7 @@ func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
 				if _, err := io.ReadFull(c, b[:]); err != nil {
 					return
 				}
-				if b[0] == 0x16 {
-					// Block TLS ClientHello immediately.
+				if b[0] == blocked {
 					return
 				}
 				up, err := net.DialTimeout("tcp", targetAddr, 3*time.Second)
@@ -401,6 +399,10 @@ func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
 	return ln.Addr().String()
 }
 
+func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
+	return startFirstByteBlockingProxy(t, targetAddr, 0x16)
+}
+
 func spawnAndExitDeadPID(t *testing.T) int {
 	t.Helper()
 	// Run the current test binary with no matching tests so it exits immediately with code 0.
@@ -413,4 +415,64 @@ func spawnAndExitDeadPID(t *testing.T) int {
 		t.Fatalf("wait helper child process: %v", err)
 	}
 	return pid
+}
+
+func startMagicBlockingProxy(t *testing.T, targetAddr string) string {
+	return startFirstByteBlockingProxy(t, targetAddr, rawMagic[0])
+}
+
+func startUpgradeStrippingProxy(t *testing.T, targetAddr string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upgrade-strip proxy: %v", err)
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Strip WebSocket upgrade headers.
+		r.Header.Del("Upgrade")
+		r.Header.Del("Sec-WebSocket-Key")
+		r.Header.Del("Sec-WebSocket-Version")
+		r.Header.Del("Sec-WebSocket-Extensions")
+		r.Header.Set("Connection", "close")
+
+		outURL := &url.URL{
+			Scheme:   "http",
+			Host:     targetAddr,
+			Path:     r.URL.Path,
+			RawQuery: r.URL.RawQuery,
+		}
+		proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+		if err != nil {
+			http.Error(w, "proxy error", http.StatusBadGateway)
+			return
+		}
+		for k, vs := range r.Header {
+			for _, v := range vs {
+				proxyReq.Header.Add(k, v)
+			}
+		}
+
+		client := &http.Client{Timeout: 60 * time.Second}
+		resp, err := client.Do(proxyReq)
+		if err != nil {
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+	})
+	return ln.Addr().String()
 }

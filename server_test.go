@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -378,21 +380,27 @@ func TestServerResolvePortPrecedence(t *testing.T) {
 
 func TestServerPeekMuxRejectsUnknownProtocolByte(t *testing.T) {
 	rs := startTestServer(t, "tok")
-	conn, err := net.DialTimeout("tcp", rs.addr, 2*time.Second)
-	if err != nil {
-		t.Fatalf("dial server: %v", err)
-	}
-	defer conn.Close()
-
-	// Send non-TLS (not 0x16) and non-printable-ASCII byte (0x01).
-	if _, err := conn.Write([]byte{0x01, 0x02, 0x03}); err != nil {
-		t.Fatalf("write garbage: %v", err)
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var buf [8]byte
-	_, err = conn.Read(buf[:])
-	if err == nil {
-		t.Fatal("expected server to close connection on unknown first byte")
+	for _, payload := range [][]byte{
+		{0x01, 0x02, 0x03},
+		{0x89, 'B', 'A', 'D'},
+	} {
+		conn, err := net.DialTimeout("tcp", rs.addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial server: %v", err)
+		}
+		if _, err := conn.Write(payload); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write %x: %v", payload, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var buf [8]byte
+		_, err = conn.Read(buf[:])
+		_ = conn.Close()
+		if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			if err == nil || strings.Contains(err.Error(), "timeout") {
+				t.Fatalf("expected immediate server close on %x, got err=%v", payload, err)
+			}
+		}
 	}
 }
 
@@ -425,7 +433,7 @@ func TestServerPendingSlotCancelDrainsDeliveredWS(t *testing.T) {
 			t.Fatalf("dial ws: %v", err)
 		}
 		dataWS := NewSafeWS(c)
-		if !srv.trackWS(dataWS) {
+		if !srv.trackConn(dataWS) {
 			_ = dataWS.Close()
 			t.Fatal("trackWS returned false")
 		}
@@ -451,7 +459,7 @@ func TestServerPendingSlotCancelDrainsDeliveredWS(t *testing.T) {
 			// Simulate handleUse cleanup when failPending finds connID already removed.
 			srv.failPending(connID)
 			if ws := slot.cancel(); ws != nil {
-				srv.untrackWS(ws)
+				srv.untrackConn(ws)
 				_ = ws.Close()
 			}
 		}
@@ -464,11 +472,11 @@ func TestServerPendingSlotCancelDrainsDeliveredWS(t *testing.T) {
 	}
 
 	srv.mu.Lock()
-	activeCount := len(srv.activeWS)
+	activeCount := len(srv.activeConns)
 	pendingCount := len(srv.pending)
 	srv.mu.Unlock()
 	if activeCount != 0 || pendingCount != 0 {
-		t.Fatalf("leaked server state: activeWS=%d pending=%d", activeCount, pendingCount)
+		t.Fatalf("leaked server state: activeConns=%d pending=%d", activeCount, pendingCount)
 	}
 }
 
@@ -533,4 +541,245 @@ func TestWSAdapterFetchStatusDoesNotLeakGoroutines(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("goroutine count grew from %d to %d after %d FetchStatus calls", baseGoroutines, runtime.NumGoroutine(), iterations)
+}
+
+func TestServerLPEndpoints401OnBadToken(t *testing.T) {
+	const goodToken = "lp-auth-token"
+	rs := startTestServer(t, goodToken)
+
+	httpClient := &http.Client{
+		Timeout: 5 * time.Second,
+	}
+
+	badTokens := []string{"", "wrong-token", goodToken + "x"}
+
+	// /lp/probe is a GET — verify it returns 401 with bad tokens.
+	for _, tok := range badTokens {
+		u := fmt.Sprintf("http://%s/lp/probe", rs.addr)
+		if tok != "" {
+			u += "?token=" + url.QueryEscape(tok)
+		}
+		resp, err := httpClient.Get(u)
+		if err != nil {
+			t.Fatalf("GET /lp/probe (token=%q): %v", tok, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GET /lp/probe (token=%q) status = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+
+	// /lp/open is a POST — verify it returns 401 with bad tokens.
+	for _, tok := range badTokens {
+		u := fmt.Sprintf("http://%s/lp/open?role=expose&service=test&port=1234", rs.addr)
+		if tok != "" {
+			u += "&token=" + url.QueryEscape(tok)
+		}
+		resp, err := httpClient.Post(u, "", nil)
+		if err != nil {
+			t.Fatalf("POST /lp/open (token=%q): %v", tok, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("POST /lp/open (token=%q) status = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+
+	// /lp/poll is a GET — verify it returns 401 with bad tokens.
+	for _, tok := range badTokens {
+		u := fmt.Sprintf("http://%s/lp/poll?id=nonexistent", rs.addr)
+		if tok != "" {
+			u += "&token=" + url.QueryEscape(tok)
+		}
+		resp, err := httpClient.Get(u)
+		if err != nil {
+			t.Fatalf("GET /lp/poll (token=%q): %v", tok, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("GET /lp/poll (token=%q) status = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+
+	// /lp/push is a POST — verify it returns 401 with bad tokens.
+	for _, tok := range badTokens {
+		u := fmt.Sprintf("http://%s/lp/push?id=nonexistent", rs.addr)
+		if tok != "" {
+			u += "&token=" + url.QueryEscape(tok)
+		}
+		resp, err := httpClient.Post(u, "application/octet-stream", strings.NewReader("data"))
+		if err != nil {
+			t.Fatalf("POST /lp/push (token=%q): %v", tok, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("POST /lp/push (token=%q) status = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+
+	// /lp/close is a POST — verify it returns 401 with bad tokens.
+	for _, tok := range badTokens {
+		u := fmt.Sprintf("http://%s/lp/close?id=nonexistent", rs.addr)
+		if tok != "" {
+			u += "&token=" + url.QueryEscape(tok)
+		}
+		resp, err := httpClient.Post(u, "", nil)
+		if err != nil {
+			t.Fatalf("POST /lp/close (token=%q): %v", tok, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("POST /lp/close (token=%q) status = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+
+	// With the good token /lp/probe must return 204.
+	resp, err := httpClient.Get(fmt.Sprintf("http://%s/lp/probe?token=%s", rs.addr, goodToken))
+	if err != nil {
+		t.Fatalf("GET /lp/probe good token: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("GET /lp/probe good token status = %d, want 204", resp.StatusCode)
+	}
+}
+
+func TestServerLPPollReturns204OnTimeout(t *testing.T) {
+	const token = "lp-poll-timeout-token"
+	rs := startTestServer(t, token)
+
+	// Open an LP session so we have a valid session id to poll against.
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	q := url.Values{}
+	q.Set("service", "poll-test")
+	q.Set("port", "9999")
+	q.Set("token", token)
+	q.Set("role", "expose")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/lp/open?%s", rs.addr, q.Encode()), nil)
+	if err != nil {
+		t.Fatalf("create /lp/open request: %v", err)
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /lp/open: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /lp/open status = %d, body = %s", resp.StatusCode, string(body))
+	}
+
+	var openReply struct {
+		Op  string `json:"op"`
+		SID string `json:"sid"`
+	}
+	if err := json.Unmarshal(body, &openReply); err != nil {
+		t.Fatalf("decode /lp/open reply: %v", err)
+	}
+	if openReply.Op != "ok" || openReply.SID == "" {
+		t.Fatalf("unexpected /lp/open reply: %s", string(body))
+	}
+
+	pollQ := url.Values{}
+	pollQ.Set("id", openReply.SID)
+	pollQ.Set("token", token)
+	drainReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/lp/poll?%s", rs.addr, pollQ.Encode()), nil)
+	if err != nil {
+		t.Fatalf("create drain /lp/poll request: %v", err)
+	}
+	drainResp, err := client.Do(drainReq)
+	if err != nil {
+		t.Fatalf("drain GET /lp/poll: %v", err)
+	}
+	drainBody, _ := io.ReadAll(drainResp.Body)
+	_ = drainResp.Body.Close()
+	if drainResp.StatusCode != http.StatusOK {
+		t.Fatalf("drain poll expected 200, got %d", drainResp.StatusCode)
+	}
+	if !strings.Contains(string(drainBody), "welcome") {
+		t.Fatalf("drain poll body = %q, expected welcome message", string(drainBody))
+	}
+
+	pollReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s/lp/poll?%s", rs.addr, pollQ.Encode()), nil)
+	if err != nil {
+		t.Fatalf("create /lp/poll request: %v", err)
+	}
+	pollClient := &http.Client{Timeout: 35 * time.Second}
+	start := time.Now()
+	pollResp, err := pollClient.Do(pollReq)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("GET /lp/poll: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, pollResp.Body)
+	_ = pollResp.Body.Close()
+
+	if pollResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("GET /lp/poll status = %d, want 204 (No Content)", pollResp.StatusCode)
+	}
+	if elapsed < 20*time.Second {
+		t.Fatalf("poll returned too early (%v), expected server to hold for ~25s", elapsed)
+	}
+}
+
+func TestServerLPPollCapsBodyAtMaxPollBytes(t *testing.T) {
+	const token = "lp-cap-token"
+	srv := newTunnelServer(context.Background(), token)
+	defer srv.closeAll()
+
+	sess := srv.newLPSession()
+	if sess == nil {
+		t.Fatal("newLPSession returned nil")
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Write 16 KiB unaligned head + 33 * 32 KiB chunks = 1 MiB + 16 KiB across 34 chunks (< lpStreamDepth).
+	totalSize := lpMaxPollBytes + 16*1024
+	want := make([]byte, totalSize)
+	for i := range want {
+		want[i] = byte(i*13 + 7)
+	}
+	if _, err := sess.outbound.Write(want[:16*1024]); err != nil {
+		t.Fatalf("write head: %v", err)
+	}
+	if _, err := sess.outbound.Write(want[16*1024:]); err != nil {
+		t.Fatalf("write tail: %v", err)
+	}
+
+	pollURL := fmt.Sprintf("%s/lp/poll?id=%s&token=%s", ts.URL, sess.id, token)
+	client := &http.Client{Timeout: 5 * time.Second}
+	var got []byte
+	for len(got) < len(want) {
+		resp, err := client.Get(pollURL)
+		if err != nil {
+			t.Fatalf("GET /lp/poll: %v", err)
+		}
+		chunk, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read /lp/poll body: %v", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /lp/poll status = %d, want 200", resp.StatusCode)
+		}
+		if len(chunk) > lpMaxPollBytes {
+			t.Fatalf("poll returned %d bytes, exceeds lpMaxPollBytes (%d)", len(chunk), lpMaxPollBytes)
+		}
+		got = append(got, chunk...)
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Fatalf("reassembled payload mismatch: got %d bytes, want %d bytes", len(got), len(want))
+	}
 }

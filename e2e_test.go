@@ -26,7 +26,8 @@ func TestE2ETunnelBidirectionalIntegrityWSSAndWS(t *testing.T) {
 		transport string
 		wantCache string
 	}{
-		{name: "wss_auto", transport: "", wantCache: "ws(s):tls"},
+		// wss_auto: auto-detect prefers b1 raw TCP now that b1 works.
+		{name: "wss_auto", transport: "", wantCache: "tcp"},
 		{name: "ws_override", transport: "ws", wantCache: ""},
 	}
 
@@ -960,4 +961,156 @@ func TestE2ETwoServicesSameSourcePortDisambiguatedByName(t *testing.T) {
 
 	checkReply(u1Addr, "A:hi")
 	checkReply(u2Addr, "B:hi")
+}
+
+func runE2EEchoIntegrity(t *testing.T, transport string, deadline time.Duration) {
+	t.Helper()
+	setupTempHome(t)
+	forceNonTTYStdin(t)
+
+	const token = "e2e-integrity-token"
+	rs := startTestServer(t, token)
+	echoAddr, _, stopEcho := startTCPEchoServer(t)
+	defer stopEcho()
+
+	if _, err := ConfigureServer(rs.addr, token, true, true); err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	expCtx, expCancel := context.WithCancel(context.Background())
+	expDone := make(chan error, 1)
+	go func() {
+		expDone <- RunExpose(expCtx, []string{"--transport", transport, echoAddr})
+	}()
+	defer func() {
+		expCancel()
+		<-expDone
+	}()
+
+	waitForSingleServiceOnline(t, rs.addr, token, false, 8*time.Second)
+
+	usePort := reserveFreePort(t)
+	useAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+	useCtx, useCancel := context.WithCancel(context.Background())
+	useDone := make(chan error, 1)
+	go func() {
+		useDone <- RunUse(useCtx, []string{"--transport", transport, strconv.Itoa(usePort)})
+	}()
+	defer func() {
+		useCancel()
+		<-useDone
+	}()
+
+	waitForTCPReady(t, useAddr, 8*time.Second)
+
+	conn, err := net.DialTimeout("tcp", useAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial useAddr %s: %v", useAddr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(deadline))
+
+	payload := make([]byte, 256*1024)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+
+	readBuf := make([]byte, len(payload))
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, rerr := io.ReadFull(conn, readBuf)
+		readErrCh <- rerr
+	}()
+
+	for off := 0; off < len(payload); {
+		end := off + 4096
+		if end > len(payload) {
+			end = len(payload)
+		}
+		n, werr := conn.Write(payload[off:end])
+		if werr != nil {
+			t.Fatalf("write payload chunk at %d: %v", off, werr)
+		}
+		off += n
+	}
+
+	if rerr := <-readErrCh; rerr != nil {
+		t.Fatalf("ReadFull echoed payload: %v", rerr)
+	}
+	if !bytes.Equal(readBuf, payload) {
+		t.Fatalf("echoed payload corrupted (%d bytes)", len(readBuf))
+	}
+}
+
+func TestE2ETunnelB1RawTCPIntegrity(t *testing.T) {
+	runE2EEchoIntegrity(t, "tcp", 15*time.Second)
+}
+
+func TestE2ETunnelB3HTTPLongPollIntegrity(t *testing.T) {
+	for _, tr := range []string{"http", "https"} {
+		t.Run(tr, func(t *testing.T) {
+			runE2EEchoIntegrity(t, tr, 30*time.Second)
+		})
+	}
+}
+
+func TestE2ECrossTierExposeB1UseB2(t *testing.T) {
+	setupTempHome(t)
+	forceNonTTYStdin(t)
+
+	const token = "e2e-cross-tier-token"
+	rs := startTestServer(t, token)
+	echoAddr, _, stopEcho := startTCPEchoServer(t)
+	defer stopEcho()
+
+	if _, err := ConfigureServer(rs.addr, token, true, true); err != nil {
+		t.Fatalf("ConfigureServer: %v", err)
+	}
+
+	// Expose via b1 (raw TCP).
+	expCtx, expCancel := context.WithCancel(context.Background())
+	expDone := make(chan error, 1)
+	go func() {
+		expDone <- RunExpose(expCtx, []string{"--transport", "tcp", echoAddr})
+	}()
+	defer func() {
+		expCancel()
+		<-expDone
+	}()
+
+	waitForSingleServiceOnline(t, rs.addr, token, false, 8*time.Second)
+
+	// Use via b2 (WebSocket plain).
+	usePort := reserveFreePort(t)
+	useAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(usePort))
+	useCtx, useCancel := context.WithCancel(context.Background())
+	useDone := make(chan error, 1)
+	go func() {
+		useDone <- RunUse(useCtx, []string{"--transport", "ws", strconv.Itoa(usePort)})
+	}()
+	defer func() {
+		useCancel()
+		<-useDone
+	}()
+
+	waitForTCPReady(t, useAddr, 8*time.Second)
+
+	conn, err := net.DialTimeout("tcp", useAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial useAddr %s: %v", useAddr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	msg := []byte("cross-tier-roundtrip")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("got %q, want %q", got, msg)
+	}
 }

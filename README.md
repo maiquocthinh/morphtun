@@ -5,7 +5,7 @@ A private TCP reverse tunnel written in Go — single binary, single public port
 ## Features
 
 - **Single binary** — runs as `server`, `expose`, `use`, or `status`.
-- **Single port** — serves TLS (`wss`) and plain (`ws`) traffic on the same public TCP port.
+- **Single port** — serves raw TCP, TLS (`wss`/`https`), and plain (`ws`/`http`) traffic on the same public TCP port via protocol peek.
 - **NAT traversal** — `expose` dials out to the relay server; no inbound port forwarding needed.
 - **Private by default** — token authentication required on every tunnel and status request.
 - **Auto transport detection** — probes and caches the best available transport per server.

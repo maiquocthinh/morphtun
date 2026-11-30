@@ -369,7 +369,7 @@ func TestCLIStatusWithTokenShowsServerExposeAndUse(t *testing.T) {
 	if statusErr != nil {
 		t.Fatalf("status with token err: %v", statusErr)
 	}
-	if !strings.Contains(out, "tcp=ws(s):tls") || !strings.Contains(out, "override=wss") {
+	if !strings.Contains(out, "tcp=tcp") || !strings.Contains(out, "override=wss") {
 		t.Fatalf("status output missing transport details:\n%s", out)
 	}
 	if !strings.Contains(out, fmt.Sprintf("- web (source_port: %d,", echoPort)) {
