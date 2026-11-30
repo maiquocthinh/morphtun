@@ -293,7 +293,7 @@ func hasHelpFlag(args []string) bool {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1)")
+	fmt.Fprintln(w, "morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1.0)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Usage:")
 	fmt.Fprintln(w, "  morphtun <command> [options]")

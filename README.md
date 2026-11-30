@@ -58,7 +58,7 @@ Connect with `ssh -p 2222 user@127.0.0.1` (omit `[name]` on `expose` to auto-gen
 
 ```plain
 $ morphtun --help
-morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1)
+morphtun — private TCP/UDP tunnel over HTTP/WebSocket (v0.1.0)
 
 Usage:
   morphtun <command> [options]
