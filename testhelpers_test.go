@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -71,13 +74,47 @@ func captureStdout(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
+func tryBindTCPAndUDP(port int) (net.Listener, net.PacketConn, int, bool) {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	pc, udpErr := net.ListenPacket("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(actualPort)))
+	if udpErr == nil {
+		return ln, pc, actualPort, true
+	}
+	_ = ln.Close()
+	return nil, nil, 0, false
+}
+
+func bindMatchingTCPAndUDP(t *testing.T) (net.Listener, net.PacketConn, int) {
+	t.Helper()
+	for attempt := 0; attempt < 8; attempt++ {
+		if ln, pc, port, ok := tryBindTCPAndUDP(0); ok {
+			return ln, pc, port
+		}
+	}
+	// Jump out of contiguous OS ephemeral/Hyper-V excluded port blocks on Windows.
+	var b [2]byte
+	for attempt := 0; attempt < 128; attempt++ {
+		if _, err := rand.Read(b[:]); err != nil {
+			t.Fatalf("bind matching tcp+udp port (rand): %v", err)
+		}
+		cand := 20000 + int(binary.BigEndian.Uint16(b[:]))%29000
+		if ln, pc, port, ok := tryBindTCPAndUDP(cand); ok {
+			return ln, pc, port
+		}
+	}
+	t.Fatal("bind matching tcp+udp port: exhausted retries")
+	return nil, nil, 0
+}
+
 func reserveFreePort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve free port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	ln, pc, port := bindMatchingTCPAndUDP(t)
+	_ = pc.Close()
 	_ = ln.Close()
 	return port
 }
@@ -94,6 +131,30 @@ func waitForTCPReady(t *testing.T, addr string, timeout time.Duration) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for TCP listener %s", addr)
+}
+
+func waitForUDPEchoReady(t *testing.T, addr string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	probe := []byte("__morphtun_udp_ready__")
+	buf := make([]byte, 2048)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("udp", addr, 300*time.Millisecond)
+		if err == nil {
+			_ = conn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+			_, werr := conn.Write(probe)
+			if werr == nil {
+				n, rerr := conn.Read(buf)
+				if rerr == nil && n > 0 {
+					_ = conn.Close()
+					return
+				}
+			}
+			_ = conn.Close()
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for UDP listener %s", addr)
 }
 
 func waitForSingleServiceOnline(t *testing.T, serverAddr, token string, useTLS bool, timeout time.Duration) ServiceInfo {
@@ -301,13 +362,11 @@ func startTCPEchoServer(t *testing.T) (addr string, port int, closeFn func()) {
 	return tcpAddr.String(), tcpAddr.Port, stop
 }
 
-// startTLSBlockingProxy listens on a local TCP port and forwards connections to targetAddr,
-// EXCEPT if the first byte is 0x16 (TLS ClientHello), it immediately closes the connection.
-func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
+func startFirstByteBlockingProxy(t *testing.T, targetAddr string, blocked byte) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen tls-blocking proxy: %v", err)
+		t.Fatalf("listen blocking proxy: %v", err)
 	}
 	var (
 		wg     sync.WaitGroup
@@ -353,8 +412,7 @@ func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
 				if _, err := io.ReadFull(c, b[:]); err != nil {
 					return
 				}
-				if b[0] == 0x16 {
-					// Block TLS ClientHello immediately.
+				if b[0] == blocked {
 					return
 				}
 				up, err := net.DialTimeout("tcp", targetAddr, 3*time.Second)
@@ -401,6 +459,10 @@ func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
 	return ln.Addr().String()
 }
 
+func startTLSBlockingProxy(t *testing.T, targetAddr string) string {
+	return startFirstByteBlockingProxy(t, targetAddr, 0x16)
+}
+
 func spawnAndExitDeadPID(t *testing.T) int {
 	t.Helper()
 	// Run the current test binary with no matching tests so it exits immediately with code 0.
@@ -413,4 +475,196 @@ func spawnAndExitDeadPID(t *testing.T) int {
 		t.Fatalf("wait helper child process: %v", err)
 	}
 	return pid
+}
+
+func startMagicBlockingProxy(t *testing.T, targetAddr string) string {
+	return startFirstByteBlockingProxy(t, targetAddr, rawMagic[0])
+}
+
+func startUpgradeStrippingProxy(t *testing.T, targetAddr string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upgrade-strip proxy: %v", err)
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Strip WebSocket upgrade headers.
+		r.Header.Del("Upgrade")
+		r.Header.Del("Sec-WebSocket-Key")
+		r.Header.Del("Sec-WebSocket-Version")
+		r.Header.Del("Sec-WebSocket-Extensions")
+		r.Header.Set("Connection", "close")
+
+		outURL := &url.URL{
+			Scheme:   "http",
+			Host:     targetAddr,
+			Path:     r.URL.Path,
+			RawQuery: r.URL.RawQuery,
+		}
+		proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+		if err != nil {
+			http.Error(w, "proxy error", http.StatusBadGateway)
+			return
+		}
+		for k, vs := range r.Header {
+			for _, v := range vs {
+				proxyReq.Header.Add(k, v)
+			}
+		}
+
+		client := &http.Client{Timeout: 60 * time.Second}
+		resp, err := client.Do(proxyReq)
+		if err != nil {
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+
+	srv := &http.Server{Handler: handler}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+	})
+	return ln.Addr().String()
+}
+
+func startUDPEchoServer(t *testing.T) (addr string, port int, closeFn func()) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp echo server: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, maxUDPPacketBytes+1)
+		for {
+			n, peer, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteTo(buf[:n], peer)
+		}
+	}()
+
+	var closeOnce sync.Once
+	stop := func() {
+		closeOnce.Do(func() {
+			_ = pc.Close()
+			wg.Wait()
+		})
+	}
+	t.Cleanup(stop)
+	udpAddr := pc.LocalAddr().(*net.UDPAddr)
+	return udpAddr.String(), udpAddr.Port, stop
+}
+
+func startUDPBlockedProxy(t *testing.T, targetAddr string) string {
+	t.Helper()
+	ln, pc, _ := bindMatchingTCPAndUDP(t)
+
+	var (
+		wg     sync.WaitGroup
+		mu     sync.Mutex
+		conns  = make(map[net.Conn]struct{})
+		closed bool
+	)
+	track := func(c net.Conn) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			return false
+		}
+		conns[c] = struct{}{}
+		return true
+	}
+	untrack := func(c net.Conn) {
+		mu.Lock()
+		delete(conns, c)
+		mu.Unlock()
+	}
+
+	// Drop all UDP datagrams arriving on the proxy port.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, maxUDPPacketBytes+1)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Forward all TCP connections transparently to targetAddr.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			clientConn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if !track(clientConn) {
+				_ = clientConn.Close()
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() {
+					untrack(c)
+					_ = c.Close()
+				}()
+				up, err := net.DialTimeout("tcp", targetAddr, 3*time.Second)
+				if err != nil {
+					return
+				}
+				if !track(up) {
+					_ = up.Close()
+					return
+				}
+				defer func() {
+					untrack(up)
+					_ = up.Close()
+				}()
+				var copyWG sync.WaitGroup
+				copyWG.Add(2)
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(up, c)
+					_ = up.Close()
+				}()
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(c, up)
+					_ = c.Close()
+				}()
+				copyWG.Wait()
+			}(clientConn)
+		}
+	}()
+
+	t.Cleanup(func() {
+		mu.Lock()
+		closed = true
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		_ = pc.Close()
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String()
 }
